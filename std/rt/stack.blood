@@ -1,14 +1,19 @@
 /// Task stacks for `std.tasks.StackTasks`: a stack of its own for one job, entered and left by a
 /// stack switch on the same thread.
 ///
-/// A stack is one anonymous mapping: a guard page at the bottom, then the stack, then the
-/// control block at the top. [[task_stack_resume]] switches from the calling stack into the task;
+/// A stack is one anonymous mapping: a guard page at the bottom, then the stack, then two context
+/// blocks, then the control block at the top. [[task_stack_resume]] switches from the calling stack into the task;
 /// [[task_stack_suspend]], called on the task, switches back. The job's end switches back too,
 /// and the stack stays mapped until [[task_stack_free]].
 ///
 /// The compiler emits the switch (`compiler/llvm/runtime/stack_switch.blood`): only x86-64 Linux
-/// has it, and it traps everywhere else. Per-task runtime state is not switched yet, so a job
-/// here must not use the arena, open a scope or trap.
+/// has it, and it traps everywhere else.
+///
+/// Each side of a switch keeps its own runtime state (`compiler/llvm/runtime/task_ctx.blood`): below
+/// the control block sit two context blocks, the task's and its resumer's, and
+/// [[task_stack_resume]] moves the thread-locals between them and TLS around each switch. A job
+/// therefore has its own arena block, scope chain and drop queues; the block is freed when the job
+/// ends.
 namespace std.rt;
 
 priv shareable extern service StackSwitchSys {
@@ -17,6 +22,16 @@ priv shareable extern service StackSwitchSys {
     fn switch_to(from: u64, to: u64, val: u64) -> u64 = "__blood_stack_switch";
     /// The stack pointer to switch to for a first entry into `entry(arg)` on the stack below `top`.
     fn first_frame(top: u64, entry: u64, arg: u64) -> u64 = "__blood_stack_init";
+    /// Bytes of one context block.
+    fn ctx_bytes() -> u64 = "__blood_task_ctx_bytes";
+    /// Writes a fresh thread's runtime state into the context block at `ctx`.
+    fn ctx_init(ctx: u64) = "__blood_task_ctx_init";
+    /// Copies the running side's runtime state out of TLS into `ctx`.
+    fn ctx_save(ctx: u64) = "__blood_task_ctx_save";
+    /// Copies `ctx` back into TLS.
+    fn ctx_restore(ctx: u64) = "__blood_task_ctx_restore";
+    /// Frees this thread's arena block, if it has one, and leaves its base empty.
+    fn arena_free() = "__blood_arena_foreign_exit";
 }
 
 @target(os: "linux")
@@ -36,6 +51,15 @@ priv const STK_DONE: u64 = 48u64;
 /// Bytes of the control block, a multiple of 16 so the stack below it starts aligned.
 priv const STK_CTL_BYTES: u64 = 64u64;
 
+/// Bytes of one context block, rounded up to 16.
+priv fn stack_ctx_bytes() -> u64 {
+    (provide { StackSwitchSys } { StackSwitchSys.ctx_bytes() } + 15u64) & ~15u64
+}
+
+/// The task's context block below the control block `ctl`, then its resumer's.
+priv fn stack_task_ctx(ctl: u64) -> u64 { ctl - 2u64 * stack_ctx_bytes() }
+priv fn stack_back_ctx(ctl: u64) -> u64 { ctl - stack_ctx_bytes() }
+
 /// Bytes of the inaccessible page below every task stack.
 pub const TASK_STACK_GUARD_BYTES: u64 = 4096u64;
 
@@ -50,7 +74,7 @@ priv const STK_FINISHED: u64 = 1u64;
 pub fn task_stack_new(bytes: u64, code: u64, env: u64) -> u64 {
     if !std.os.linux() { return 0u64 }
     let stack = (bytes + TASK_STACK_GUARD_BYTES - 1u64) & ~(TASK_STACK_GUARD_BYTES - 1u64)
-    let map_bytes = stack + TASK_STACK_GUARD_BYTES
+    let map_bytes = stack + TASK_STACK_GUARD_BYTES + ((STK_CTL_BYTES + 2u64 * stack_ctx_bytes() + TASK_STACK_GUARD_BYTES - 1u64) & ~(TASK_STACK_GUARD_BYTES - 1u64))
     let map: u64 = provide { std.rt.RtSys } {
         std.rt.RtSys.mmap(0u64, map_bytes, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
     }
@@ -64,21 +88,32 @@ pub fn task_stack_new(bytes: u64, code: u64, env: u64) -> u64 {
     if false { let _ = stack_entry(0u64) }
     let entry = std.ffi.CFn.raw(provide { StackEntrySys } { StackEntrySys.entry() })
     rt_store_u64(ctl, STK_BACK_SP, 0u64)
-    rt_store_u64(ctl, STK_TASK_SP, provide { StackSwitchSys } { StackSwitchSys.first_frame(ctl, entry, ctl) })
+    rt_store_u64(ctl, STK_TASK_SP, provide { StackSwitchSys } { StackSwitchSys.first_frame(stack_task_ctx(ctl), entry, ctl) })
     rt_store_u64(ctl, STK_CODE, code)
     rt_store_u64(ctl, STK_ENV, env)
     rt_store_u64(ctl, STK_MAP, map)
     rt_store_u64(ctl, STK_MAP_BYTES, map_bytes)
     rt_store_u64(ctl, STK_DONE, 0u64)
+    provide { StackSwitchSys } { StackSwitchSys.ctx_init(stack_task_ctx(ctl)) }
     ctl
 }
 
 /// Runs the task at `ctl` until it suspends or its job finishes, and returns whether it finished.
-/// A finished task is not resumed again.
+/// A finished task is not resumed again. The caller's runtime state is set aside for the task's
+/// and back again, so each side sees its own arena, scopes and budgets.
 pub fn task_stack_resume(ctl: u64) -> bool {
     if rt_load_u64(ctl, STK_DONE) != 0u64 { return true }
     let to = rt_load_u64(ctl, STK_TASK_SP)
-    let got = provide { StackSwitchSys } { StackSwitchSys.switch_to(ctl + STK_BACK_SP, to, STK_SUSPENDED) }
+    let mine = stack_task_ctx(ctl)
+    let back = stack_back_ctx(ctl)
+    let got = provide { StackSwitchSys } {
+        StackSwitchSys.ctx_save(back)
+        StackSwitchSys.ctx_restore(mine)
+        let got = StackSwitchSys.switch_to(ctl + STK_BACK_SP, to, STK_SUSPENDED)
+        StackSwitchSys.ctx_save(mine)
+        StackSwitchSys.ctx_restore(back)
+        got
+    }
     got == STK_FINISHED
 }
 
@@ -100,7 +135,7 @@ pub fn task_stack_free(ctl: u64) {
 pub fn task_stack_low(ctl: u64) -> u64 { rt_load_u64(ctl, STK_MAP) + TASK_STACK_GUARD_BYTES }
 
 /// The first code a task stack runs, called by `@__blood_stack_start` with the C ABI: the task's
-/// job, then the finished mark. Its return switches back with [[STK_FINISHED]].
+/// job, then its arena block's release and the finished mark. Its return switches back with [[STK_FINISHED]].
 ///
 /// Registered in `INTERNAL_EXPORT_HOOKS`.
 @c_fn("blood_rt_stack_entry")
@@ -109,6 +144,7 @@ pub fn stack_entry(ctl: u64) -> u64 {
     let code = rt_load_u64(ctl, STK_CODE)
     let env = rt_load_u64(ctl, STK_ENV)
     provide { JobSys } { JobSys.run(code, env) };
+    provide { StackSwitchSys } { StackSwitchSys.arena_free() }
     rt_store_u64(ctl, STK_DONE, 1u64)
     STK_FINISHED
 }

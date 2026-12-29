@@ -1,6 +1,7 @@
 # Stackful tasks
 
-Status: draft design for this experimental branch. Nothing described here is built.
+Status: draft design for this experimental branch. Built so far: the stack switch and the per-task
+state switch, both from step 1.
 
 `std.tasks.StackTasks` is a stackful provider of `std.tasks.Tasks`. A task that waits on a `Channel`,
 a `Mutex`, `sleep`, a join or a socket parks a small stack of its own instead of holding an OS thread.
@@ -109,12 +110,12 @@ Blood source cannot contain assembly. The rt unit emits the switch and the start
 functions whose body is one inline `asm` (`compiler/llvm/runtime/stack_switch.blood`), and
 `__blood_stack_init` as plain IR. `std/rt/stack.blood` declares them in an `extern service`.
 Both functions are rows in `RT_SIGS`, so the direct x64 backend binds them to the runtime. Other
-targets get stubs that trap. The entry is the `` `blood_rt_stack_entry`, listed in
+targets get stubs that trap. The entry is the `@c_fn` `blood_rt_stack_entry`, listed in
 `INTERNAL_EXPORT_HOOKS`, which runs the job through `JobSys.run(code, env)`.
 
-The entry's C wrapper pushes an `` frame onto the thread's `__blood_export_frame` chain.
-Until the per-task state below is switched, that chain points into whichever task ran last. A
-trap that a recovering frame would catch can then land on the wrong stack.
+The entry's C wrapper pushes an `@export` frame only in runtimes that recover from traps
+(`RtMode.HostExport`, `RtMode.Library`); in a program, `__blood_export_enter` is empty. Where the
+frame exists, it is part of the task's state below, so the chain moves with the task.
 
 Already checked on x86-64:
 
@@ -147,24 +148,51 @@ The rows above are the starting classification; the table in the compiler is the
 because it emits the thread-locals and knows the full list:
 
 ```
-__blood_task_ctx_save(ctx: *u8)      // copy the running task's words out of TLS into ctx
-__blood_task_ctx_restore(ctx: *u8)   // copy ctx's words back into TLS
-__blood_task_ctx_bytes               // size of ctx
+__blood_task_ctx_bytes() -> u64       // size of one context block
+__blood_task_ctx_init(ctx: u64)       // write a fresh thread's values into ctx
+__blood_task_ctx_save(ctx: u64)       // copy the running side's task-owned state out of TLS into ctx
+__blood_task_ctx_restore(ctx: u64)    // copy ctx back into TLS
 ```
 
-They copy only the words a task owns; words a thread owns are never touched. The scheduler calls
-save before every switch and restore after it, and knows nothing else about the state. When new
-per-task state appears, only these two functions and the classification change.
+They copy only the state a task owns; state a thread owns is never touched. The rt unit generates
+them last (`compiler/llvm/runtime/task_ctx.blood`): it reads the thread-local globals it has
+defined, keeps the ones the classification marks task, adds each run of task-owned `RtTls` words,
+and lays them out as one LLVM struct. Each mode defines a different set: a program has no
+`@export` frames, so its block has no trap-recovery state.
 
-**One classification table.** A table in the compiler lists every `RtTls` word (by its `std.rt.TLS_*`
-constant) and every compiler-emitted `thread_local` global, each marked task or thread; the two
-functions are generated from it. A test fails if any `RtTls` word or emitted `thread_local` is missing
-from the table, so new state cannot be shared between tasks by accident.
+Each task stack holds two blocks below its control block: the task's and its resumer's.
+`task_stack_resume` saves the resumer's state, restores the task's, switches, and on the way back
+saves the task's and restores the resumer's. `task_stack_suspend` only switches. A new task's block
+starts from `__blood_task_ctx_init`, the values a fresh thread has.
+
+**One classification table.** `TASK_CTX_RT_WORDS` lists all 64 `RtTls` words in offset order (by their
+`std.rt.TLS_*` constants where those are public), each task, thread or free. `TASK_CTX_GLOBALS` lists
+every compiler-emitted `thread_local` global. `task_ctx_tests.blood` builds the rt unit for four
+targets in all three runtime modes. It fails if a defined thread-local is not in the table, if a
+row names a global no unit defines, or if save and restore touch a thread-owned global. A new
+`RtTls` word must take a free row, which a reviewer sees in the diff.
 
 **Each task has its own arena block.** The per-thread arena is a 1 MiB block (`std.rt.ARENA_SLAB_BYTES`)
 reclaimed by watermark, last-in, first-out. Tasks interleaving on one block would free each other's
-memory, so a task maps its own block the first time it uses the arena; physical pages are committed as
-they are touched. Step 2 revisits this, because a 1 MiB block per task works against the 1–2 KB target.
+memory, so a task maps its own block the first time it uses the arena (its context starts with an
+empty base); physical pages are committed as they are touched. When the job ends, `stack_entry`
+frees the block through `__blood_arena_foreign_exit`. Step 2 revisits this, because a 1 MiB block per
+task works against the 1–2 KB target.
+
+What the switch costs, measured on x86-64 (`--release`): a round trip (resume plus suspend) takes
+179 ns, against 14 ns for the bare stack switch. One block is about 3.3 KB, and 3 KB of it is the
+inline arrays of the deferred-drop and clone queues (64 entries each), copied whole on every
+switch. Two blocks per task add up to two pages to each stack mapping.
+
+Known gaps:
+
+- The budgets a task owns (`__blood_heap_deadline`, `__blood_copy_deadline`) are compared against
+  counters the thread owns, so another task's allocations count against a task's heap budget.
+- `@__blood_cbctx_*`, the callback context of an FFI trampoline, is an `internal` thread-local in
+  the trampoline's own unit. The rt unit cannot reach it, so a task must not switch inside a C
+  callback.
+- `TLS_FLAGS` bits 34..37 (runtime locks held across `rt_try_run`) belong to a job, but the word
+  stays with the thread for its other bits.
 
 ### Park and wake
 
@@ -529,15 +557,16 @@ building with the new compiler and then using that build as the seed.
 
 To verify while building:
 
-- How a trap that a recovering frame catches (an `@export` boundary, a test's `child_report`)
-  unwinds when the frame belongs to another task. This depends on the per-task state switch.
+- How a trap that a recovering frame catches (an `@export` boundary in a library) unwinds on a
+  task stack. The frame chain now moves with the task; no test covers it yet.
 - How the byte count reaches each `fork` site at run time. It is known only after codegen, so it
   needs a per-site size table emitted before the final link.
 - What `carrier_limit()` returns under `StackTasks`, where a parked task holds no carrier.
 
 To measure after v1:
 
-- The cost of saving and restoring the per-task state on every switch.
+- Copying only the live entries of the deferred-drop and clone queues, instead of the whole inline
+  arrays, to bring the switch closer to the bare 14 ns.
 - Back-edge safepoints for compute loops. `compiler/llvm/preempt.blood` already emits opt-in
   cooperative safepoints on loop back-edges (polled through `TLS_PREEMPT_PTR`); measure them under
   `StackTasks` and extend them to `become`.

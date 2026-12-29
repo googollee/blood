@@ -478,6 +478,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     }
     push_crash_unwind_runtime(mut out, link, target, firewall, mode, image)
     push_stack_switch_runtime(mut out, link, target)
+    push_task_ctx_runtime(mut out, link)
     if target is LlvmTarget.Wasm32Wasi {
         push_wasi_weak_libc_fallbacks(mut out)
         // Match `wasm_rt_ir`: tag #0/#1 with `"no-builtins"` so weak libc/math fallbacks cannot lower into self-calls.

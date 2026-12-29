@@ -396,6 +396,9 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// - word 44 (`352`): [[TLS_STEPS_RESERVE]]
 /// - word 45 (`360`): [[TLS_CONTRACT_STEPS]]
 /// - word 46 (`368`): `TLS_NET_WAKE`
+///
+/// A new word also takes its row in `compiler.TASK_CTX_RT_WORDS`, which says whether it moves with a
+/// `StackTasks` task or stays with the thread.
 pub const TLS_LOCKDEP: u64 = 240u64;
 /// Address of this thread's [[DetTlsSlot]] while it runs as a deterministic worker (word 32,
 /// `std/rt/det/runtime.blood`), else `0`. Read it through [[det_sched_slot]].

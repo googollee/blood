@@ -1,0 +1,94 @@
+/// The per-task state classification covers every thread-local an rt unit defines, and the
+/// generated save and restore copy exactly the task-owned ones.
+namespace compiler;
+
+/// Each rt unit the classification must cover: every runtime mode on each target family.
+priv fn task_ctx_rt_irs() -> Vec<str> fails { BodyGap } {
+    let out: Vec<str> = Vec.new()
+    for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "arm64-apple-macosx", "x86_64-pc-windows-msvc"] {
+        for mode in [RtMode.Program, RtMode.HostExport, RtMode.Library] {
+            let rt = test_rt_input()
+            rt.target = triple.clone()
+            rt.mode = mode
+            out.push(unit_rt_ir(rt)?)
+        }
+    }
+    out
+}
+
+/// The text of the function `sym` defines in `ir`, from its `define` line to its closing brace.
+priv fn task_ctx_fn_body(ir: str, sym: str) -> str {
+    let body = ""
+    let inside = false
+    for line in std.text.lines(ir) {
+        if line.starts_with("define ") && line.contains("@$sym(") { inside = true }
+        if inside {
+            body.push(line)
+            body.push("\n")
+            if line == "}" { break }
+        }
+    }
+    body
+}
+
+test "every RtTls word is classified once, in offset order" {
+    assert TASK_CTX_RT_WORDS.len() * 8 == std.rt.TLS_BYTES
+    for i in 0..TASK_CTX_RT_WORDS.len() {
+        assert TASK_CTX_RT_WORDS[i].off == i * 8
+    }
+}
+
+test "every thread-local an rt unit defines is classified, and every classified global is defined somewhere" {
+    let seen: Vec<str> = Vec.new()
+    for ir in task_ctx_rt_irs()? {
+        for d in rt_tls_defs(ir) {
+            assert task_ctx_global_owner(d.sym) is .Some(_)
+            seen.push(d.sym.clone())
+        }
+    }
+    for row in TASK_CTX_GLOBALS {
+        // Wasm's freestanding runtime defines these two.
+        if row.sym == "@__blood_clone_heap_free" || row.sym == "@__blood_wasm_errno" { continue }
+        assert seen.contains(row.sym)
+    }
+}
+
+test "the classification never gives one RtTls offset or global two owners" {
+    for i in 0..TASK_CTX_GLOBALS.len() {
+        for j in i + 1..TASK_CTX_GLOBALS.len() {
+            assert TASK_CTX_GLOBALS[i].sym != TASK_CTX_GLOBALS[j].sym
+        }
+    }
+}
+
+test "save and restore copy the task's thread-locals and leave the thread's alone" {
+    for ir in task_ctx_rt_irs()? {
+        let save = task_ctx_fn_body(ir, TASK_CTX_SAVE_SYM)
+        let restore = task_ctx_fn_body(ir, TASK_CTX_RESTORE_SYM)
+        assert save != "" && restore != ""
+        assert task_ctx_fn_body(ir, TASK_CTX_INIT_SYM) != ""
+        assert task_ctx_fn_body(ir, TASK_CTX_BYTES_SYM) != ""
+        for d in rt_tls_defs(ir) {
+            let owner = task_ctx_global_owner(d.sym)
+            let named = save.contains("(ptr ${d.sym})")
+            if d.sym == "@__blood_rt_tls" { assert named }
+            else if owner is .Some(.Task) { assert named && restore.contains("(ptr ${d.sym})") }
+            else { assert !named && !restore.contains("(ptr ${d.sym})") }
+        }
+    }
+}
+
+test "a program's context block holds the arena, the drop queues and the task's RtTls words" {
+    let ir = unit_rt_ir(test_rt_input())?
+    let ty: str = for line in std.text.lines(ir) {
+        if line.starts_with("%__blood_task_ctx = type ") { break line.clone() }
+    } else { "" }
+    assert ty.contains("ptr, i64, ptr")
+    assert ty.contains("[64 x { ptr, i64, i64, ptr }]")
+    assert ty.contains("[64 x { ptr, ptr }]")
+    // Words 5..10 (pool run head through cancel hub) are one run.
+    assert ty.contains("[6 x i64]")
+    let init = task_ctx_fn_body(ir, TASK_CTX_INIT_SYM)
+    assert init.contains("store i64 -1, ptr")
+    assert init.contains("store ptr null, ptr")
+}

@@ -116,3 +116,81 @@ test "overflowing a task stack hits its guard page and reports a stack overflow"
         assert msg.contains("possible stack overflow") && msg.contains("std.rt.stack_deep_sum")
     }
 }
+
+/// A task's runtime state is its own: a word the task owns starts at a fresh thread's value, a
+/// change to it stays with the task across suspends, and the resumer keeps its own value.
+@target(os: "linux")
+test "a task keeps its own runtime state across switches" {
+    if !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return () }
+    // Word 0: the control block; words 1..3: what the job saw.
+    let cell = rt_alloc(32u64)
+    let outer = tls_get(TLS_CANCEL_CELL)
+    tls_set(TLS_CANCEL_CELL, 0xA11u64)
+    with_stack(65536u64, || {
+        rt_store_u64(cell, 8u64, tls_get(TLS_CANCEL_CELL))
+        tls_set(TLS_CANCEL_CELL, 0xB22u64)
+        task_stack_suspend(rt_load_u64(cell, 0u64))
+        rt_store_u64(cell, 16u64, tls_get(TLS_CANCEL_CELL))
+        // A word the thread owns is shared.
+        rt_store_u64(cell, 24u64, tls_get(TLS_HOST_CPU))
+    }, { ctl =>
+        rt_store_u64(cell, 0u64, ctl)
+        assert !task_stack_resume(ctl)
+        assert tls_get(TLS_CANCEL_CELL) == 0xA11u64
+        tls_set(TLS_CANCEL_CELL, 0xC33u64)
+        assert task_stack_resume(ctl)
+        assert tls_get(TLS_CANCEL_CELL) == 0xC33u64
+    })
+    assert rt_load_u64(cell, 8u64) == 0u64
+    assert rt_load_u64(cell, 16u64) == 0xB22u64
+    assert rt_load_u64(cell, 24u64) == tls_get(TLS_HOST_CPU)
+    tls_set(TLS_CANCEL_CELL, outer)
+    rt_free(cell)
+}
+
+/// Each round allocates in the arena, suspends while the block is live, and counts in word `slot`
+/// of `cell` the rounds where the block came back changed. With one arena for every side, the
+/// other side's allocations and resets land on the live block.
+priv fn stack_arena_job(cell: u64, ctl_slot: u64, slot: u64, tag: u8) {
+    for round in 0u64..20u64 {
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(200u64 + round * 24u64, tag)
+            task_stack_suspend(rt_load_u64(cell, ctl_slot))
+            let changed = false
+            for b in buf { if b != tag { changed = true } }
+            if changed { rt_store_u64(cell, slot, rt_load_u64(cell, slot) + 1u64) }
+        }
+    }
+}
+
+/// Fills a fresh arena block between resumes.
+priv fn stack_arena_scribble() -> bool {
+    provide { std.mem.Arena } {
+        let buf: [u8] = std.slice.new<u8>(8192u64, 0xEEu8)
+        buf[8191] == 0xEEu8
+    }
+}
+
+@target(os: "linux")
+test "interleaved tasks and their resumer each keep their own arena" {
+    if !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return () }
+    // Words 0 and 1: the control blocks; words 2 and 3: each job's changed rounds.
+    let cell = rt_alloc(32u64)
+    for w: u64 in 0u64..4u64 { rt_store_u64(cell, w * 8u64, 0u64) }
+    with_stack(65536u64, || { stack_arena_job(cell, 0u64, 16u64, 0x11u8) }, { ca =>
+        rt_store_u64(cell, 0u64, ca)
+        with_stack(65536u64, || { stack_arena_job(cell, 8u64, 24u64, 0x22u8) }, { cb =>
+            rt_store_u64(cell, 8u64, cb)
+            let done_a = false
+            let done_b = false
+            while !(done_a && done_b) {
+                if !done_a { done_a = task_stack_resume(ca) }
+                assert stack_arena_scribble()
+                if !done_b { done_b = task_stack_resume(cb) }
+                assert stack_arena_scribble()
+            }
+        })
+    })
+    assert rt_load_u64(cell, 16u64) == 0u64 && rt_load_u64(cell, 24u64) == 0u64
+    rt_free(cell)
+}

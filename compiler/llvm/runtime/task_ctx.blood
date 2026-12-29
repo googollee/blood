@@ -1,0 +1,286 @@
+/// Per-task runtime state for `std.tasks.StackTasks`: which thread-locals a task owns, and the
+/// functions that move them between TLS and the task's context block.
+///
+/// Tasks interleave on one carrier thread, so every thread-local that describes the running
+/// job (its arena, scope chain, deferred drops, budgets, trap recovery, cancellation) must move
+/// with the task. The classification below is the only list of that state; the rt unit
+/// generates four functions from it:
+///
+/// - `@__blood_task_ctx_bytes() -> i64`: the size of one context block.
+/// - `@__blood_task_ctx_init(ctx)`: writes a fresh thread's values into a block.
+/// - `@__blood_task_ctx_save(ctx)`: copies the task-owned thread-locals into a block.
+/// - `@__blood_task_ctx_restore(ctx)`: copies a block back into the thread-locals.
+///
+/// A thread-local the rt unit defines but [[task_ctx_global_owner]] does not name stays with the
+/// thread; `task_ctx_tests.blood` fails on any such name, so new state is classified on arrival.
+namespace compiler;
+
+/// Symbol names the rt unit defines and `std.rt` declares.
+pub const TASK_CTX_BYTES_SYM: str = "__blood_task_ctx_bytes"
+pub const TASK_CTX_INIT_SYM: str = "__blood_task_ctx_init"
+pub const TASK_CTX_SAVE_SYM: str = "__blood_task_ctx_save"
+pub const TASK_CTX_RESTORE_SYM: str = "__blood_task_ctx_restore"
+
+/// The LLVM type of one context block.
+priv const TASK_CTX_TY: str = "%__blood_task_ctx"
+
+/// Who owns one piece of thread-local state while tasks interleave on a thread.
+@derive(Copy)
+pub enum TaskCtxOwner {
+    /// Moves with the running task.
+    Task,
+    /// Stays with the carrier thread.
+    Thread,
+    /// An unused `RtTls` word.
+    Free,
+}
+
+/// One word of the 512-byte `RtTls` block (`@__blood_rt_tls`, `std/rt/mem.blood`).
+@derive(Copy)
+pub struct TaskCtxWord {
+    pub off: u64,
+    pub owner: TaskCtxOwner,
+}
+
+/// One compiler-emitted thread-local global.
+pub struct TaskCtxGlobal {
+    pub sym: str,
+    pub owner: TaskCtxOwner,
+}
+
+/// Every `RtTls` word in offset order. A word the scheduler or the allocator keeps per thread
+/// (caches, worker identity, profiling, lockdep, id strides) is `Thread`; a word that describes
+/// the running job or one of its waits is `Task`.
+pub const TASK_CTX_RT_WORDS: [TaskCtxWord; 64] = [
+    TaskCtxWord { off: std.rt.TLS_FLAGS, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_BUF_HEAD_0, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_BUF_HEAD_1, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_BUF_EXT, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_HOST_CPU, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_POOL_RUN_HEAD, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_POOL_ROOT_TAG, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.sync.TLS_HELD_MUTEX, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.sync.TLS_EXPORT_DEPTH, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_CANCEL_CELL, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_CANCEL_HUB, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_POOL_SLOT_PAGE, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_POOL_SLOT_HINT, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_PROF_FLUSHED_ALLOCS, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_PROF_FLUSHED_BYTES, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_PROF_FLUSHED_COPIES, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_PROF_SITES, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_PROF_STATE, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_CANCEL_WAIT, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_JOB_TRAP_CODE, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_PENDING_BOX, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_PENDING_DROP, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_UNWIND_TRAP_CODE, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_UNWIND_BOX_HEAD, owner: TaskCtxOwner.Task },
+    // `TLS_WORKER_CTX`: the worker loop's context.
+    TaskCtxWord { off: 192, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_UNWIND_CLEANUP_HEAD, owner: TaskCtxOwner.Task },
+    // `TLS_WIN_THREAD_HANDLE`.
+    TaskCtxWord { off: 208, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_NATIVE_JOIN_LIVE, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_NATIVE_JOIN_CELL, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_POLL_CANCEL_WAKE, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_LOCKDEP, owner: TaskCtxOwner.Thread },
+    // `TLS_TEMP_SIGBLOCK`, reserved.
+    TaskCtxWord { off: 248, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_DET_SCHED, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.hot.TLS_HELD_HOT_LEASE, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.hot.TLS_HOT_LEASE_UNWIND_ABI, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_MASK_DEPTH, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_CONT_STATE, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_JOB_ID, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_JOB_ID_CUR, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_JOB_ID_END, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_BOX_HEAD_16, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_BOX_DEPTH_16, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_CONT_END, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_PREEMPT_PTR, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: std.rt.TLS_STEPS_RESERVE, owner: TaskCtxOwner.Task },
+    TaskCtxWord { off: std.rt.TLS_CONTRACT_STEPS, owner: TaskCtxOwner.Task },
+    // `TLS_NET_WAKE`: the thread's cached wake socket.
+    TaskCtxWord { off: 368, owner: TaskCtxOwner.Thread },
+    TaskCtxWord { off: 376, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 384, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 392, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 400, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 408, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 416, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 424, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 432, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 440, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 448, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 456, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 464, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 472, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 480, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 488, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 496, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: 504, owner: TaskCtxOwner.Free },
+]
+
+/// Every thread-local global an rt unit defines, other than `@__blood_rt_tls` (classified word by
+/// word in [[TASK_CTX_RT_WORDS]]).
+pub const TASK_CTX_GLOBALS: [TaskCtxGlobal; 33] = [
+    // The arena: each task allocates its own block on first use.
+    TaskCtxGlobal { sym: "@__blood_arena_base", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_arena_wm", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_arena_drops", owner: TaskCtxOwner.Task },
+    // The scope chain.
+    TaskCtxGlobal { sym: "@__blood_active_scope", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_draining", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_ctx_restore_head", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_stack_cap_head", owner: TaskCtxOwner.Task },
+    // Deferred drops and clones.
+    TaskCtxGlobal { sym: "@__blood_dead_head", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_dead_len", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_dead_cap", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_dead_inline", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_clone_head", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_clone_len", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_clone_cap", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_clone_inline", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_cloning", owner: TaskCtxOwner.Task },
+    // Budgets.
+    TaskCtxGlobal { sym: "@__blood_steps_left", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_heap_deadline", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_copy_deadline", owner: TaskCtxOwner.Task },
+    // Trap recovery (`@export` frames; only in runtimes that recover).
+    TaskCtxGlobal { sym: "@__blood_export_frame", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_export_jmp", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_export_err", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_trap_code", owner: TaskCtxOwner.Task },
+    TaskCtxGlobal { sym: "@__blood_in_trap", owner: TaskCtxOwner.Task },
+    // Counters the budgets compare against, and the thread's identity.
+    TaskCtxGlobal { sym: "@__blood_heap_allocs", owner: TaskCtxOwner.Thread },
+    TaskCtxGlobal { sym: "@__blood_heap_bytes", owner: TaskCtxOwner.Thread },
+    TaskCtxGlobal { sym: "@__blood_buffer_copies", owner: TaskCtxOwner.Thread },
+    TaskCtxGlobal { sym: "@__blood_tls_tid", owner: TaskCtxOwner.Thread },
+    // Per-thread setup the runtime does once.
+    TaskCtxGlobal { sym: "@__blood_altstack_ready", owner: TaskCtxOwner.Thread },
+    TaskCtxGlobal { sym: "@__blood_arena_attached", owner: TaskCtxOwner.Thread },
+    // Wasm only: the freestanding allocator's free list and `errno`.
+    TaskCtxGlobal { sym: "@__blood_clone_heap_free", owner: TaskCtxOwner.Thread },
+    TaskCtxGlobal { sym: "@__blood_wasm_errno", owner: TaskCtxOwner.Thread },
+    // The block classified word by word.
+    TaskCtxGlobal { sym: "@__blood_rt_tls", owner: TaskCtxOwner.Thread },
+]
+
+/// The owner [[TASK_CTX_GLOBALS]] gives `sym`, or `None` when it names no such global.
+pub fn task_ctx_global_owner(sym: str) -> Option<TaskCtxOwner> {
+    for row in TASK_CTX_GLOBALS {
+        if row.sym == sym { break Option.Some(row.owner) }
+    } else { Option.None }
+}
+
+/// One thread-local definition in an rt unit's text.
+pub struct TlsDef {
+    pub sym: str,
+    pub ty: str,
+    pub init: str,
+}
+
+/// Every thread-local global `ir` defines, in order. Declarations (`external`) are skipped.
+pub fn rt_tls_defs(ir: str) -> Vec<TlsDef> {
+    let out: Vec<TlsDef> = Vec.new()
+    for line in std.text.lines(ir) {
+        if !line.starts_with("@") || !line.contains("thread_local") || line.contains(" external ") { continue }
+        if line_tls_def(line) is .Some(d) { out.push(d) }
+    }
+    out
+}
+
+/// `line` as `@sym = <words> global <type> <init>, align <n>`, or `None`.
+priv fn line_tls_def(line: str) -> Option<TlsDef> {
+    let (sym, rest) = try {
+        let p = std.text.split_once(line, " = ")?
+        let q = std.text.split_once(p.after, " global ")?
+        (p.before.clone(), q.after.clone())
+    } catch { NotFound {} => return Option.None }
+    let body: str = try { std.text.split_once(rest, ", align ")?.before.clone() } catch { NotFound {} => rest.clone() }
+    // The type ends at the first space outside brackets.
+    let depth: u64 = 0
+    let cut: u64 = body.len()
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == '[' || b == '{' || b == '<' { depth = depth + 1 }
+        else if b == ']' || b == '}' || b == '>' { if depth > 0 { depth = depth - 1 } }
+        else if b == ' ' && depth == 0 { cut = i; break }
+    }
+    if cut == body.len() { return Option.None }
+    let ty = body[..cut].clone()
+    let init = body[cut + 1..].clone()
+    Option.Some(TlsDef { sym: sym, ty: ty, init: init })
+}
+
+/// One field of the context block: `len` bytes of `ty` at `sym` plus `off`.
+priv struct TaskCtxField {
+    sym: str,
+    off: u64,
+    ty: str,
+    init: str,
+}
+
+/// The context block's fields for the thread-locals `ir` defines: each task-owned global, then
+/// each run of task-owned `RtTls` words.
+priv fn task_ctx_fields(ir: str) -> Vec<TaskCtxField> {
+    let fields: Vec<TaskCtxField> = Vec.new()
+    let has_rt_tls = false
+    for d in rt_tls_defs(ir) {
+        if d.sym == "@__blood_rt_tls" { has_rt_tls = true }
+        if task_ctx_global_owner(d.sym) is .Some(.Task) {
+            fields.push(TaskCtxField { sym: d.sym.clone(), off: 0, ty: d.ty.clone(), init: d.init.clone() })
+        }
+    }
+    if !has_rt_tls { return fields }
+    let i: u64 = 0
+    while i < TASK_CTX_RT_WORDS.len() {
+        if !(TASK_CTX_RT_WORDS[i].owner is .Task) { i = i + 1; continue }
+        let start = i
+        while i < TASK_CTX_RT_WORDS.len() && TASK_CTX_RT_WORDS[i].owner is .Task { i = i + 1 }
+        fields.push(TaskCtxField { sym: "@__blood_rt_tls", off: TASK_CTX_RT_WORDS[start].off, ty: "[${i - start} x i64]", init: "zeroinitializer" })
+    }
+    fields
+}
+
+/// Emits the context-block type and the four functions over the thread-locals `out` already
+/// defines, so it runs after every other part of the rt unit.
+pub fn push_task_ctx_runtime(mut out: str, link: str) {
+    let fields = task_ctx_fields(out)
+    let tys: Vec<str> = Vec.new()
+    for f in fields { tys.push(f.ty.clone()) }
+    let ty_body = if tys.is_empty() { "{}" } else { "{ ${std.text.join(tys, ", ")} }" }
+    ensure_rt_decl(mut out, "@llvm.memcpy.p0.p0.i64", DECL_MEMCPY)
+    out.push("$TASK_CTX_TY = type $ty_body\n\n")
+    out.push("define ${link}i64 @${TASK_CTX_BYTES_SYM}() noinline #0 {\nentry:\n  ret i64 ptrtoint (ptr getelementptr ($TASK_CTX_TY, ptr null, i32 1) to i64)\n}\n\n")
+    let init: Vec<str> = Vec.new()
+    let save: Vec<str> = Vec.new()
+    let restore: Vec<str> = Vec.new()
+    let head = "%c = inttoptr i64 %ctx to ptr"
+    init.push(head.clone())
+    save.push(head.clone())
+    restore.push(head.clone())
+    for k in 0..fields.len() {
+        let f = fields[k].clone()
+        let field = "%f$k = getelementptr inbounds $TASK_CTX_TY, ptr %c, i32 0, i32 $k"
+        let tls = "%t$k = call ptr @llvm.threadlocal.address.p0(ptr ${f.sym})"
+        let at = "%a$k = getelementptr inbounds i8, ptr %t$k, i64 ${f.off}"
+        let size = "i64 ptrtoint (ptr getelementptr (${f.ty}, ptr null, i32 1) to i64)"
+        init.push(field.clone())
+        init.push("store ${f.ty} ${f.init}, ptr %f$k, align 1")
+        save.push(field.clone()); save.push(tls.clone()); save.push(at.clone())
+        restore.push(field.clone()); restore.push(tls.clone()); restore.push(at.clone())
+        save.push("call void @llvm.memcpy.p0.p0.i64(ptr %f$k, ptr %a$k, $size, i1 false)")
+        restore.push("call void @llvm.memcpy.p0.p0.i64(ptr %a$k, ptr %f$k, $size, i1 false)")
+    }
+    init.push("ret void")
+    save.push("ret void")
+    restore.push("ret void")
+    push_ir_fn(mut out, "define ${link}void @${TASK_CTX_INIT_SYM}(i64 %ctx) noinline #0", [("entry", init)])
+    push_ir_fn(mut out, "define ${link}void @${TASK_CTX_SAVE_SYM}(i64 %ctx) noinline #0", [("entry", save)])
+    push_ir_fn(mut out, "define ${link}void @${TASK_CTX_RESTORE_SYM}(i64 %ctx) noinline #0", [("entry", restore)])
+    out.push("\n")
+}
