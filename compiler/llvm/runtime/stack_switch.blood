@@ -1,0 +1,67 @@
+/// The stack switch behind `std.tasks.StackTasks`: three runtime symbols that move a thread
+/// between its own stack and a task stack.
+///
+/// - `@__blood_stack_switch(from, to, val) -> val` pushes the callee-saved registers on the
+///   current stack, stores the stack pointer at `from`, loads `to` as the stack pointer, pops
+///   that stack's registers and returns `val` there. 48 bytes plus the return address.
+/// - `@__blood_stack_init(top, entry, arg) -> sp` lays a first frame below `top` so a switch to
+///   `sp` enters `@__blood_stack_start`, which calls `entry(arg)` with the C ABI.
+/// - `@__blood_stack_start` is that first frame's return address. When `entry` returns, it
+///   switches to the stack pointer stored in the first word at `arg` with `entry`'s result,
+///   discarding the task stack: the word holds the side that last switched in.
+///
+/// The first frame's `rbp` is `0`, so a frame-pointer walk stops at the task stack's base.
+/// Only x86-64 ELF has them; on any other target all three trap.
+namespace compiler;
+
+/// Symbol names the rt unit defines and `std.rt` declares.
+pub const STACK_SWITCH_SYM: str = "__blood_stack_switch"
+pub const STACK_INIT_SYM: str = "__blood_stack_init"
+pub const STACK_START_SYM: str = "__blood_stack_start"
+
+/// Bytes of the first frame `@__blood_stack_init` lays: six callee-saved registers and the
+/// return address into `@__blood_stack_start`.
+pub const STACK_FIRST_FRAME_BYTES: u64 = 56
+
+/// Whether `target` has a real stack switch rather than trapping stubs.
+pub fn stack_switch_supported(target: LlvmTarget) -> bool {
+    target is LlvmTarget.X86_64Linux
+}
+
+/// Emits the three stack-switch symbols with linkage word `link`.
+pub fn push_stack_switch_runtime(mut out: str, link: str, target: LlvmTarget) {
+    if !stack_switch_supported(target) {
+        out.push("define ${link}i64 @${STACK_SWITCH_SYM}(i64 %from, i64 %to, i64 %val) cold noinline #0 {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n")
+        out.push("define ${link}i64 @${STACK_INIT_SYM}(i64 %top, i64 %start_fn, i64 %arg) cold noinline #0 {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n")
+        out.push("define ${link}void @${STACK_START_SYM}() cold noinline #0 {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n\n")
+        return
+    }
+    // `naked`: the body is the whole function, with no prologue, so the pushes are the frame.
+    let pops = "popq %r15\\0Apopq %r14\\0Apopq %r13\\0Apopq %r12\\0Apopq %rbx\\0Apopq %rbp\\0Aretq"
+    let switch_asm = "pushq %rbp\\0Apushq %rbx\\0Apushq %r12\\0Apushq %r13\\0Apushq %r14\\0Apushq %r15\\0Amovq %rsp, (%rdi)\\0Amovq %rsi, %rsp\\0Amovq %rdx, %rax\\0A$pops"
+    out.push("define ${link}i64 @${STACK_SWITCH_SYM}(i64 %from, i64 %to, i64 %val) naked noinline nounwind {\nentry:\n  call void asm sideeffect \"$switch_asm\", \"\"()\n  unreachable\n}\n")
+    // Entered by `retq` with `%rsp` 16-byte aligned, `%r12` = entry and `%r13` = arg. When entry
+    // returns, `%rax` holds its result and the stack at `(%r13)` is the side that last switched in.
+    let start_asm = "movq %r13, %rdi\\0Acallq *%r12\\0Amovq (%r13), %rsp\\0A$pops"
+    out.push("define ${link}void @${STACK_START_SYM}() naked noinline nounwind {\nentry:\n  call void asm sideeffect \"$start_asm\", \"\"()\n  unreachable\n}\n")
+    // Frame from low to high: r15, r14, r13 = arg, r12 = entry, rbx, rbp = 0, return address.
+    // After the six pops and `retq`, `%rsp` is `sp0`: aligned, with two zero words above it.
+    push_ir_fn(mut out, "define ${link}i64 @${STACK_INIT_SYM}(i64 %top, i64 %start_fn, i64 %arg) noinline #0", [
+        ("entry", [
+            "%al = and i64 %top, -16",
+            "%sp0 = sub i64 %al, 16",
+            "%sp = sub i64 %sp0, $STACK_FIRST_FRAME_BYTES",
+            "%p = inttoptr i64 %sp to ptr",
+            "call void @llvm.memset.p0.i64(ptr align 8 %p, i8 0, i64 ${STACK_FIRST_FRAME_BYTES + 16}, i1 false)",
+            "%p13 = getelementptr inbounds i8, ptr %p, i64 16",
+            "store i64 %arg, ptr %p13, align 8",
+            "%p12 = getelementptr inbounds i8, ptr %p, i64 24",
+            "store i64 %start_fn, ptr %p12, align 8",
+            "%pra = getelementptr inbounds i8, ptr %p, i64 48",
+            "store ptr @${STACK_START_SYM}, ptr %pra, align 8",
+            "ret i64 %sp",
+        ]),
+    ])
+    out.push("\n")
+}
+

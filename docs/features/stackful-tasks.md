@@ -42,6 +42,7 @@ per prime, connected by `Channel`s):
 | --- | --- |
 | Stack switch | hand-written assembly emitted by the compiler runtime; 48 bytes saved on the task stack |
 | Scheduler | one ready queue per carrier; tasks stay on the carrier that started them |
+| Per-task state | two compiler-emitted functions save and restore the task-owned TLS words; one arena block per task |
 | Waits | a stackful backend for `std/rt/wait_line.blood`; `Channel`, `Mutex`, `sleep` and joins park |
 | Socket IO | non-blocking syscall; on `WouldBlock`, register with the carrier's `Poll` and park |
 | Blocking IO | files, DNS and ttys go to `std.rt.OffPoolTasks` |
@@ -56,12 +57,14 @@ per prime, connected by `Channel`s):
 ## Step 0: environment
 
 ```sh
+.github/release/seed.sh linux-x86_64          # the seed pinned in .github/release/seed.json
 blood load --stage-only .
 blood build --dev blood.drive.main -o /tmp/blood-new
+/tmp/blood-new test std/rt/stack_tests.blood   # compiler changes need the new binary
 ```
 
 Edits to `std/` take effect directly in this checkout, so the seal on `Tasks` layers does not apply
-inside std. Register new files in the batches in `compiler/package.blood`. This branch allows unsafe
+inside std. Batches are inferred from paths, so a new file needs no registration. This branch allows unsafe
 code (`std.Unsafe`, `extern service`) for the runtime pieces.
 
 ## Step 1: the runtime
@@ -80,7 +83,7 @@ size with exact bounds.
 | Wait points | `std/rt/wait_line.blood` | A stackful backend on the `WAIT_BACKEND_CONT` seam. Park puts the current task on the line and switches to the scheduler. When a round goes from `PARKED` to `READY`, `wait_notify_resume` returns a one-shot linear `ResumeToken`, and the scheduler enqueues the task exactly once. `Channel`, `Mutex` and `sleep` do not change. |
 | Runtime waits | `std/rt/` | Every wait under `StackTasks` must go through the line. A direct futex wait or spin left in the runtime blocks the whole carrier, and deadlocks if the waker is a task on the same carrier. Audit them. |
 | Socket IO | blocking paths of `std.sys.Net` | See "Park and wake". |
-| Thread-locals | — | A task never leaves its carrier, so TLS addresses stay valid across waits. |
+| Thread-locals | `std/rt/mem.blood` | A task never leaves its carrier, so TLS addresses stay valid across waits. Their contents do not: see "Per-task runtime state". |
 
 ### Stack switch
 
@@ -89,16 +92,79 @@ stack pointer, loads the target's, pops and returns. The saved state is 48 bytes
 stack. aarch64 needs its own version (`x19`–`x29`, `lr`, and the callee-saved halves of `v8`–`v15`).
 
 ```
-stack_switch(save: *u64, to: u64)    // store rsp into *save, continue on the stack at `to`
+__blood_stack_switch(from: *u64, to: u64, val: u64) -> u64  // store rsp at from, return val on `to`
+__blood_stack_init(top: u64, entry: u64, arg: u64) -> u64   // sp whose first switch calls entry(arg)
+__blood_stack_start                                         // that first frame's return address
 ```
+
+A fresh stack's first frame holds `entry` in `r12`, `arg` in `r13` and `0` in `rbp`, so a
+frame-pointer walk stops at the stack's base. `__blood_stack_start` calls `entry(arg)` with the C
+ABI. When `entry` returns, it switches to the stack pointer in the first word at `arg` with
+`entry`'s result. The task stack is then abandoned. Each stack's control block therefore starts
+with `back_sp`: the side that last switched in stores its stack pointer there.
 
 A round trip (two switches) measures 14 ns on x86-64.
 
-Blood source cannot contain assembly, but the compiler already emits LLVM IR text for runtime helpers
-in `compiler/llvm/runtime/` (for example `__blood_futex_wake_all`) and inline `asm` elsewhere (for
-example `compiler/llvm/crypto/probes.blood`). The switch is emitted there as module-level assembly under
-a `__blood_` name, and `std/rt/` declares it in an `extern service`. Only the scheduler calls it,
+Blood source cannot contain assembly. The rt unit emits the switch and the start as `naked` LLVM
+functions whose body is one inline `asm` (`compiler/llvm/runtime/stack_switch.blood`), and
+`__blood_stack_init` as plain IR. `std/rt/stack.blood` declares them in an `extern service`.
+Both functions are rows in `RT_SIGS`, so the direct x64 backend binds them to the runtime. Other
+targets get stubs that trap. The entry is the `` `blood_rt_stack_entry`, listed in
+`INTERNAL_EXPORT_HOOKS`, which runs the job through `JobSys.run(code, env)`.
+
+The entry's C wrapper pushes an `` frame onto the thread's `__blood_export_frame` chain.
+Until the per-task state below is switched, that chain points into whichever task ran last. A
+trap that a recovering frame would catch can then land on the wrong stack.
+
+Already checked on x86-64:
+
+- A trap on a task stack ends the process as a trap does (exit 101, `blood trap:`).
+- Overflowing a task stack faults on its guard page. The crash report runs on the thread's
+  `sigaltstack`, names a possible stack overflow, and lists the task's own frames.
+- The pinned seed builds the tree with the switch declared. Only the scheduler calls it,
 through one function. The switch never crosses threads, so it touches neither the TLS base nor `errno`.
+
+### Per-task runtime state
+
+Per-thread runtime state assumes that one thread runs one job at a time, or nests jobs last-in,
+first-out (`pool_help_on`). `StackTasks` interleaves tasks on a carrier, so the state that belongs to
+the running task must move with it. Two places hold such state:
+
+| Where | State | Owner |
+| --- | --- | --- |
+| `RtTls` (`std/rt/mem.blood`) | cancellation chain (`TLS_CANCEL_WAIT`), held-mutex chain (`TLS_HELD_MUTEX`, `TLS_EXPORT_DEPTH`), interrupt-mask depth (`TLS_MASK_DEPTH`), job ids, box heads, step and contract budgets, `TLS_CONT_STATE` | task |
+| `RtTls` | profiling counters (`TLS_PROF_*`), lockdep state pointer (`TLS_LOCKDEP`), `TLS_DET_SCHED`, `TLS_PREEMPT_PTR` | thread |
+| compiler-emitted `thread_local` globals | arena (`__blood_arena_base`, `_wm`, `_drops`, `_attached`) | task |
+| | scope chain (`__blood_active_scope`, `__blood_draining`, `__blood_ctx_restore_head`) | task |
+| | trap recovery (`__blood_export_frame`, `_jmp`, `_err`, `__blood_in_trap`, `__blood_trap_code`) | task |
+| | deferred drops and clone stacks (`__blood_dead_*`, `__blood_clone_*`, `__blood_cloning`, `__blood_stack_cap_head`) | task |
+| | budgets (`__blood_steps_left`, `__blood_heap_deadline`, `__blood_copy_deadline`) | task |
+| | monotonic counters (`__blood_heap_allocs`, `__blood_buffer_copies`), `__blood_tls_tid` | thread |
+
+The rows above are the starting classification; the table in the compiler is the source of truth.
+
+**Two functions own the switch of this state.** The compiler emits them next to the stack switch,
+because it emits the thread-locals and knows the full list:
+
+```
+__blood_task_ctx_save(ctx: *u8)      // copy the running task's words out of TLS into ctx
+__blood_task_ctx_restore(ctx: *u8)   // copy ctx's words back into TLS
+__blood_task_ctx_bytes               // size of ctx
+```
+
+They copy only the words a task owns; words a thread owns are never touched. The scheduler calls
+save before every switch and restore after it, and knows nothing else about the state. When new
+per-task state appears, only these two functions and the classification change.
+
+**One classification table.** A table in the compiler lists every `RtTls` word (by its `std.rt.TLS_*`
+constant) and every compiler-emitted `thread_local` global, each marked task or thread; the two
+functions are generated from it. A test fails if any `RtTls` word or emitted `thread_local` is missing
+from the table, so new state cannot be shared between tasks by accident.
+
+**Each task has its own arena block.** The per-thread arena is a 1 MiB block (`std.rt.ARENA_SLAB_BYTES`)
+reclaimed by watermark, last-in, first-out. Tasks interleaving on one block would free each other's
+memory, so a task maps its own block the first time it uses the arena; physical pages are committed as
+they are touched. Step 2 revisits this, because a 1 MiB block per task works against the 1–2 KB target.
 
 ### Park and wake
 
@@ -463,17 +529,19 @@ building with the new compiler and then using that build as the seed.
 
 To verify while building:
 
-- Once std declares the `__blood_` switch extern, can the pinned seed still build the tree? If an
-  unused reference breaks the link, self-host twice as for `become`.
-- How the first switch enters a fresh stack at a Blood `fn`, and how a trap unwinds across a switch.
+- How a trap that a recovering frame catches (an `@export` boundary, a test's `child_report`)
+  unwinds when the frame belongs to another task. This depends on the per-task state switch.
 - How the byte count reaches each `fork` site at run time. It is known only after codegen, so it
   needs a per-site size table emitted before the final link.
 - What `carrier_limit()` returns under `StackTasks`, where a parked task holds no carrier.
 
 To measure after v1:
 
-- Back-edge checkpoints (a counter on loop back-edges and `become`) for compute loops, and whether the
-  existing step counting can carry them.
+- The cost of saving and restoring the per-task state on every switch.
+- Back-edge safepoints for compute loops. `compiler/llvm/preempt.blood` already emits opt-in
+  cooperative safepoints on loop back-edges (polled through `TLS_PREEMPT_PTR`); measure them under
+  `StackTasks` and extend them to `become`.
+- Arena use in fork bodies, to replace the 1 MiB arena block per task.
 - Task stack sizes on real programs, to decide whether bounded heavy calls should move to the carrier
   stack automatically above some size.
 - How often fork bodies call through `fn` pointers. If often, bound them by the worst function whose

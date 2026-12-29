@@ -1,0 +1,118 @@
+namespace std.rt;
+
+/// Sum of `1..=n` the slow way, so a task stack holds `n` real frames.
+priv fn stack_deep_sum(n: u64) -> u64 {
+    if n == 0u64 { return 0u64 }
+    n + stack_deep_sum(std.u64.black_box(n - 1u64))
+}
+
+/// Runs `body` with a task stack of `bytes` for `job`, then frees the stack. `job` outlives every
+/// resume `body` makes.
+priv fn with_stack(bytes: u64, job: || -> (), body: u64 -> ()) {
+    let (code, env, _pay) = stack_job_parts(job)
+    let ctl = task_stack_new(bytes, code, env)
+    assert ctl != 0u64
+    body(ctl)
+    task_stack_free(ctl)
+}
+
+priv fn stack_cap5(n: u64) -> u64 { if n < 5u64 { n } else { 5u64 } }
+
+@target(os: "linux")
+test "a task stack runs its job and switches back at each suspend and at the end" {
+    if !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return () }
+    // Word 0: the control block; word 1: what the job has done so far.
+    let cell = rt_alloc(16u64)
+    rt_store_u64(cell, 8u64, 0u64)
+    with_stack(65536u64, || {
+        let ctl = rt_load_u64(cell, 0u64)
+        for _ in 0u64..3u64 {
+            rt_store_u64(cell, 8u64, rt_load_u64(cell, 8u64) + 1u64)
+            task_stack_suspend(ctl)
+        }
+        rt_store_u64(cell, 8u64, rt_load_u64(cell, 8u64) + stack_deep_sum(1000u64))
+    }, { ctl =>
+        rt_store_u64(cell, 0u64, ctl)
+        let outside: u64 = 7u64
+        for round: u64 in 1u64..4u64 {
+            assert !task_stack_resume(ctl)
+            assert rt_load_u64(cell, 8u64) == round
+            outside = outside * 3u64
+        }
+        assert task_stack_resume(ctl)
+        assert rt_load_u64(cell, 8u64) == 3u64 + 500500u64
+        assert outside == 189u64
+        assert task_stack_resume(ctl)
+    })
+    rt_free(cell)
+}
+
+@target(os: "linux")
+test "two task stacks interleave on one thread" {
+    if !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return () }
+    // Words 0 and 1: the control blocks; words 2 and 3: each job's progress.
+    let cell = rt_alloc(32u64)
+    for w: u64 in 0u64..4u64 { rt_store_u64(cell, w * 8u64, 0u64) }
+    with_stack(16384u64, || {
+        for _ in 0u64..5u64 {
+            rt_store_u64(cell, 16u64, rt_load_u64(cell, 16u64) + 1u64)
+            task_stack_suspend(rt_load_u64(cell, 0u64))
+        }
+    }, { ca =>
+        rt_store_u64(cell, 0u64, ca)
+        with_stack(16384u64, || {
+            for _ in 0u64..5u64 {
+                rt_store_u64(cell, 24u64, rt_load_u64(cell, 24u64) + 10u64)
+                task_stack_suspend(rt_load_u64(cell, 8u64))
+            }
+        }, { cb =>
+            rt_store_u64(cell, 8u64, cb)
+            let done_a = false
+            let done_b = false
+            let rounds: u64 = 0u64
+            while !(done_a && done_b) {
+                if !done_a { done_a = task_stack_resume(ca) }
+                if !done_b { done_b = task_stack_resume(cb) }
+                rounds += 1u64
+                assert rt_load_u64(cell, 16u64) == stack_cap5(rounds)
+                assert rt_load_u64(cell, 24u64) == 10u64 * stack_cap5(rounds)
+            }
+            assert rounds == 6u64
+        })
+    })
+    rt_free(cell)
+}
+
+/// Overflows on purpose: the trap a job raises on its task stack.
+priv fn stack_trap_job(cell: u64) {
+    rt_store_u64(cell, 0u64, std.u64.black_box(0xFFFF_FFFF_FFFF_FFFFu64) + 1u64)
+}
+
+/// A trap on a task stack ends the process the way a trap on the thread's own stack does: the
+/// crash path runs on the thread's `sigaltstack`, whichever stack faulted.
+@target(os: "linux")
+test "a trap on a task stack ends the process as a trap" {
+    if !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return () }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, msg) = std.r#test.child_report(|| {
+            let cell = rt_alloc(8u64)
+            with_stack(65536u64, || { stack_trap_job(cell) }, { ctl => let _ = task_stack_resume(ctl) })
+        })?
+        assert (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == 101i32 && msg.contains("blood trap:")
+    }
+}
+
+/// Overflowing a task stack faults on its guard page, and the crash report runs on the thread's
+/// `sigaltstack`: the report names the overflow and the task's own frames, then the signal kills.
+@target(os: "linux")
+test "overflowing a task stack hits its guard page and reports a stack overflow" {
+    if !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return () }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, msg) = std.r#test.child_report(|| {
+            let cell = rt_alloc(8u64)
+            with_stack(16384u64, || { rt_store_u64(cell, 0u64, stack_deep_sum(1000000u64)) }, { ctl => let _ = task_stack_resume(ctl) })
+        })?
+        assert (status & 127i32) == 11i32
+        assert msg.contains("possible stack overflow") && msg.contains("std.rt.stack_deep_sum")
+    }
+}

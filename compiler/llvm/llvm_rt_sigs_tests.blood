@@ -10,13 +10,13 @@ pub fn rt_decl_fingerprint(text: str) -> u64 {
 test "the runtime ABI's declarations keep their bytes" {
     let text: str = ""
     for row in runtime_decls(RtMode.Program) { text.push(row.line); text.push("\n") }
-    assert text.len() == 6681
-    assert rt_decl_fingerprint(text) == 430373146
+    assert text.len() == 6827
+    assert rt_decl_fingerprint(text) == 274320911
 }
 
 test "library runtime declarations insert exactly the five export globals" {
     let table = runtime_decls(RtMode.Library)
-    assert table.len() == 92
+    assert table.len() == 94
     assert table[32].sym == "@__blood_export_err"
     assert table[33].line == "@__blood_export_jmp = external dso_local thread_local global ptr, align 8"
     assert table[34].line == "@__blood_export_empty = external hidden constant [16 x i8], align 16"

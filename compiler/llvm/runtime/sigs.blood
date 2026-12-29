@@ -528,7 +528,7 @@ priv const RT_BIT_HEAP_BYTES: u8 = rt_lo_bit_index(RtLoBit.HeapBytes)
 
 /// Runtime exports in their stable emission order. Bodies and target-specific C imports do
 /// not affect this ABI; only library exports add rows.
-pub const RT_SIGS: [RtSig; 92] = [
+pub const RT_SIGS: [RtSig; 94] = [
     RtSig { sym: "@__blood_buf_empty", shape: RtShape.Global { ty: "[8 x i8]", storage: RtStorage.Global, align: 64 } },
     RtSig { sym: "%ArenaDropNode", shape: RtShape.Type { body: "{ ptr, i64, ptr, i64, ptr }" } },
     RtSig { sym: "@__blood_heap_allocs", shape: RtShape.Global { ty: "i64", storage: RtStorage.Tls, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_HEAP_ALLOCS, owner: StateOwner.Heap, need_bit: RT_BIT_HEAP_ALLOCS }) } },
@@ -621,6 +621,8 @@ pub const RT_SIGS: [RtSig; 92] = [
     RtSig { sym: "@__blood_ctx_restore_head", shape: RtShape.Export { ty: "ptr", storage: RtStorage.Tls, align: 8 } },
     RtSig { sym: "@__blood_stack_cap_head", shape: RtShape.Export { ty: "ptr", storage: RtStorage.Tls, align: 8 } },
     RtSig { sym: TEST_SKIP_HOOK_SYM, shape: RtShape.Global { ty: "ptr", storage: RtStorage.Global, align: 8 } },
+    RtSig { sym: "@__blood_stack_switch", shape: RtShape.Function { ret: "i64", params: "i64, i64, i64", attrs: " noinline nounwind" } },
+    RtSig { sym: "@__blood_stack_init", shape: RtShape.Function { ret: "i64", params: "i64, i64, i64", attrs: " noinline nounwind" } },
 ]
 
 /// The `RT_SIGS` row for `sym`, or `None` when the table names no such declaration. A runtime

@@ -1,0 +1,117 @@
+/// Task stacks for `std.tasks.StackTasks`: a stack of its own for one job, entered and left by a
+/// stack switch on the same thread.
+///
+/// A stack is one anonymous mapping: a guard page at the bottom, then the stack, then the
+/// control block at the top. [[task_stack_resume]] switches from the calling stack into the task;
+/// [[task_stack_suspend]], called on the task, switches back. The job's end switches back too,
+/// and the stack stays mapped until [[task_stack_free]].
+///
+/// The compiler emits the switch (`compiler/llvm/runtime/stack_switch.blood`): only x86-64 Linux
+/// has it, and it traps everywhere else. Per-task runtime state is not switched yet, so a job
+/// here must not use the arena, open a scope or trap.
+namespace std.rt;
+
+priv shareable extern service StackSwitchSys {
+    /// Saves the callee-saved registers on this stack, stores its stack pointer at `from`, loads
+    /// `to` and returns `val` on that stack.
+    fn switch_to(from: u64, to: u64, val: u64) -> u64 = "__blood_stack_switch";
+    /// The stack pointer to switch to for a first entry into `entry(arg)` on the stack below `top`.
+    fn first_frame(top: u64, entry: u64, arg: u64) -> u64 = "__blood_stack_init";
+}
+
+@target(os: "linux")
+priv shareable extern service StackEntrySys {
+    @c_symbol("blood_rt_stack_entry") fn entry() -> std.ffi.CFn<u64>;
+}
+
+/// Words of a task stack's control block. The switch on a job's end reads `BACK_SP` at the
+/// control block's own address, so it stays word 0.
+priv const STK_BACK_SP: u64 = 0u64;
+priv const STK_TASK_SP: u64 = 8u64;
+priv const STK_CODE: u64 = 16u64;
+priv const STK_ENV: u64 = 24u64;
+priv const STK_MAP: u64 = 32u64;
+priv const STK_MAP_BYTES: u64 = 40u64;
+priv const STK_DONE: u64 = 48u64;
+/// Bytes of the control block, a multiple of 16 so the stack below it starts aligned.
+priv const STK_CTL_BYTES: u64 = 64u64;
+
+/// Bytes of the inaccessible page below every task stack.
+pub const TASK_STACK_GUARD_BYTES: u64 = 4096u64;
+
+/// What a switch back to the resumer carries: the task suspended, or its job finished.
+priv const STK_SUSPENDED: u64 = 0u64;
+priv const STK_FINISHED: u64 = 1u64;
+
+/// Maps a task stack of `bytes` (rounded up to whole pages) for the job `code(env)`, a forked
+/// closure's parts as [[stack_job_parts]] gives them, and returns its control block, or `0` when the
+/// host refuses the mapping. Nothing runs until [[task_stack_resume]]. The closure must outlive the
+/// stack's last resume.
+pub fn task_stack_new(bytes: u64, code: u64, env: u64) -> u64 {
+    if !std.os.linux() { return 0u64 }
+    let stack = (bytes + TASK_STACK_GUARD_BYTES - 1u64) & ~(TASK_STACK_GUARD_BYTES - 1u64)
+    let map_bytes = stack + TASK_STACK_GUARD_BYTES
+    let map: u64 = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(0u64, map_bytes, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
+    }
+    if map == std.rt.MAP_FAILED || map == 0u64 { return 0u64 }
+    let guarded = provide { std.rt.RtSys } { std.rt.RtSys.mprotect(map, TASK_STACK_GUARD_BYTES, std.rt.PROT_NONE) }
+    if guarded != 0i32 {
+        let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(map, map_bytes) }
+        return 0u64
+    }
+    let ctl = map + map_bytes - STK_CTL_BYTES
+    if false { let _ = stack_entry(0u64) }
+    let entry = std.ffi.CFn.raw(provide { StackEntrySys } { StackEntrySys.entry() })
+    rt_store_u64(ctl, STK_BACK_SP, 0u64)
+    rt_store_u64(ctl, STK_TASK_SP, provide { StackSwitchSys } { StackSwitchSys.first_frame(ctl, entry, ctl) })
+    rt_store_u64(ctl, STK_CODE, code)
+    rt_store_u64(ctl, STK_ENV, env)
+    rt_store_u64(ctl, STK_MAP, map)
+    rt_store_u64(ctl, STK_MAP_BYTES, map_bytes)
+    rt_store_u64(ctl, STK_DONE, 0u64)
+    ctl
+}
+
+/// Runs the task at `ctl` until it suspends or its job finishes, and returns whether it finished.
+/// A finished task is not resumed again.
+pub fn task_stack_resume(ctl: u64) -> bool {
+    if rt_load_u64(ctl, STK_DONE) != 0u64 { return true }
+    let to = rt_load_u64(ctl, STK_TASK_SP)
+    let got = provide { StackSwitchSys } { StackSwitchSys.switch_to(ctl + STK_BACK_SP, to, STK_SUSPENDED) }
+    got == STK_FINISHED
+}
+
+/// On the task at `ctl`: switches back to whoever resumed it, and returns at the next resume.
+pub fn task_stack_suspend(ctl: u64) {
+    let back = rt_load_u64(ctl, STK_BACK_SP)
+    let _ = provide { StackSwitchSys } { StackSwitchSys.switch_to(ctl + STK_TASK_SP, back, STK_SUSPENDED) }
+}
+
+/// Unmaps the task stack at `ctl`. A task that has not finished loses its stack with its frames.
+pub fn task_stack_free(ctl: u64) {
+    if ctl == 0u64 { return }
+    let map = rt_load_u64(ctl, STK_MAP)
+    let map_bytes = rt_load_u64(ctl, STK_MAP_BYTES)
+    let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(map, map_bytes) }
+}
+
+/// The lowest usable address of the task stack at `ctl`, just above its guard page.
+pub fn task_stack_low(ctl: u64) -> u64 { rt_load_u64(ctl, STK_MAP) + TASK_STACK_GUARD_BYTES }
+
+/// The first code a task stack runs, called by `@__blood_stack_start` with the C ABI: the task's
+/// job, then the finished mark. Its return switches back with [[STK_FINISHED]].
+///
+/// Registered in `INTERNAL_EXPORT_HOOKS`.
+@c_fn("blood_rt_stack_entry")
+pub fn stack_entry(ctl: u64) -> u64 {
+    if ctl == 0u64 { return STK_FINISHED }
+    let code = rt_load_u64(ctl, STK_CODE)
+    let env = rt_load_u64(ctl, STK_ENV)
+    provide { JobSys } { JobSys.run(code, env) };
+    rt_store_u64(ctl, STK_DONE, 1u64)
+    STK_FINISHED
+}
+
+/// A job's `(code, env, packet bytes)`: what [[task_stack_new]] takes.
+priv fn stack_job_parts(job: || -> ()) -> (u64, u64, u64) = @intrinsic("rt_job_parts");
