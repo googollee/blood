@@ -809,14 +809,17 @@ priv fn chan_spin_until_changed(seq_a: u64, seq: u32) -> bool {
     false
 }
 
-/// Whether bounded user-space spinning is profitable (native execution only, skipping single-core,
-/// oversubscribed (`pool_p_held_relaxed > eff`), or Clotmon-suppressed (`POOL_SPIN_SUPPRESS_OFF != 0`)
-/// pools and WASM; does not call `pool_page` or any syscall so VM fiber purity is preserved).
-/// Treats uninitialized `ROOT_POOL_CPUS == 0` conservatively as unknown (no spin) unless a running
-/// pool page reports effective target `> 1` (mirroring `pool_target_on`).
+/// Whether bounded user-space spinning is profitable (native execution only, skipping threads that
+/// run `StackTasks` tasks, single-core, oversubscribed (`pool_p_held_relaxed > eff`), or
+/// Clotmon-suppressed (`POOL_SPIN_SUPPRESS_OFF != 0`) pools and WASM; does not call `pool_page` or
+/// any syscall so VM fiber purity is preserved). Treats uninitialized `ROOT_POOL_CPUS == 0`
+/// conservatively as unknown (no spin) unless a running pool page reports effective target `> 1`
+/// (mirroring `pool_target_on`).
 @inline
 priv fn chan_can_spin() -> bool {
     if std.perf.steps() != 0 || std.os.target_os() == 3 { return false }
+    // The other end of a `StackTasks` channel runs on this thread, and only once this task parks.
+    if std.rt.tls_get(std.rt.TLS_STACK_SCHED) != 0 { return false }
     let cpus = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_CPUS), Ordering.Relaxed);
     if cpus == 1 { return false }
     let page = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), Ordering.Relaxed);

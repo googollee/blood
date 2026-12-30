@@ -400,9 +400,21 @@ pub fn std.rt.net_wait_slice_ns(began_ns: u64, pool_ns: u64) -> u64 fails { std.
 /// empty slice the pool asked for, so rescue-less pools never strand. Callers must only pass `began_ns`
 /// while holding an active `std.rt.enter_blocking` bracket (so `std.rt.pool_block_hint()` cannot release
 /// `P` without a matching `std.rt.exit_blocking`).
+/// On a `StackTasks` task stack, the task parks on its carrier's `epoll` for the slice instead
+/// ([[std.rt.stack_sched_fd_wait]]).
 priv fn std.net_poll_slice(raw: i32, events: i16, end_ns: Option<u64>, began_ns: Option<u64>) -> Option<bool> needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Windows {
         fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    if began_ns is .Some(began) && std.rt.stack_sched_current() != 0 {
+        let now = std.rt.monotonic_ns()
+        let end = end_ns ?? std.u64.MAX
+        if now >= end { return .Some(false) }
+        let slice_ns = std.net_wait_slice_ns(began, 0)?
+        let until = if slice_ns != 0 && slice_ns < end - now { now + slice_ns } else { end }
+        let got = std.rt.stack_sched_fd_wait(raw, events, until)
+        if got == std.rt.STACK_FD_READY { return .Some(true) }
+        if got == std.rt.STACK_FD_TIMEOUT { return .None }
     }
     let pool_ns = if began_ns is .Some(_) { std.rt.pool_host_wait_slice_ns() } else { 0 }
     // In a live trackable scope, arm the thread's cancellation wake channel so cancel wakes

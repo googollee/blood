@@ -1,0 +1,427 @@
+/// `StackTasks`: forks on task stacks, spread over carrier threads, each staying on the thread it
+/// starts on.
+namespace std.tasks;
+
+/// Whether this host runs forks on task stacks; elsewhere `StackTasks` runs them inline.
+priv fn stack_tasks_real() -> bool { std.os.linux() && std.os.host_cpu() is std.os.CpuArch.X86_64 }
+
+priv struct StackWordErr { text: str }
+
+priv fn stack_word(n: u64, bad: bool) -> str fails { StackWordErr } {
+    let w = "word-$n-tail"
+    if bad { fail StackWordErr { text: w } }
+    w
+}
+
+test "StackTasks: joins return each child's own Ok or Err" {
+    provide { Tasks = StackTasks } {
+        let ok = scope {
+            let a = fork { stack_word(1u64, false)? }
+            let b = fork { stack_word(2u64, true)? }
+            let c = fork { 40u64 + 2u64 }
+            let ra: std.Result<str, StackWordErr> = Task.join(move a)
+            let rb: std.Result<str, StackWordErr> = Task.join(move b)
+            let rc: std.Result<u64, NoError> = Task.join(move c)
+            let la = match ra { std.Result.Ok { value } => value == "word-1-tail", std.Result.Err { .. } => false }
+            let lb = match rb { std.Result.Ok { .. } => false, std.Result.Err { error } => error.text == "word-2-tail" }
+            let lc = match rc { std.Result.Ok { value } => value == 42u64, std.Result.Err { .. } => false }
+            la && lb && lc
+        }
+        assert ok
+        assert Tasks.width() >= 1u64 && Tasks.carrier_limit() == Tasks.width()
+        if !stack_tasks_real() { assert Tasks.width() == 1u64 }
+    }
+}
+
+/// Yields `n` times, clearing the word at `moved_at` if the task is ever on another thread than
+/// the one it started on, and returns that thread's id.
+priv fn stack_yield_steps(n: u64, moved_at: u64) -> u64 {
+    let tid = task_tid()
+    for _ in 0..n {
+        std.rt.stack_sched_yield()
+        if task_tid() != tid { std.rt.atomic_store_at<u64>(moved_at, 0u64, .Relaxed) }
+    }
+    tid
+}
+
+test "StackTasks: forks spread over the carriers, and each stays on the thread it starts on" {
+    if !stack_tasks_real() { return () }
+    let stayed = ScopeCell { cell: 1u64 }
+    let stayed_at = cell_addr(stayed)
+    let width = std.rt.stack_sched_width()
+    let tids: Vec<u64> = provide { Tasks = StackTasks } {
+        scope {
+            let tasks: Vec<Task<u64, NoError>> = Vec.new_linear<Task<u64, NoError>>()
+            for _ in 0..(4u64 * width) { tasks.push_linear(fork { stack_yield_steps(8u64, stayed_at) }) }
+            let out: Vec<u64> = []
+            tasks.drain_with(|move t: Task<u64, NoError>| -> () { out.push(t.join_ok()) })
+            out
+        }
+    }
+    assert cell_load(stayed, .Acquire) == 1u64
+    let seen: Vec<u64> = []
+    for t in tids { if !seen.contains(t) { seen.push(t) } }
+    assert seen.len() == width
+}
+
+priv fn stack_leaves(fan: u64, hits_at: u64) needs { Tasks } {
+    let frame = Tasks.scope_enter(make_cancel_token(0u64, 0u64), std.Option<u64>.None)
+    for _ in 0..fan { task_forget(Tasks.fork(frame, || -> () { let _ = std.rt.atomic_fetch_add_at<u64>(hits_at, 1u64, .AcqRel) })) }
+    let _ = Tasks.yield_now(frame)
+    Tasks.scope_exit(frame)
+}
+
+priv fn stack_tree(outer: u64, fan: u64, hits_at: u64) needs { Tasks } {
+    let frame = Tasks.scope_enter(make_cancel_token(0u64, 0u64), std.Option<u64>.None)
+    for _ in 0..outer { task_forget(Tasks.fork(frame, || -> () { stack_leaves(fan, hits_at) })) }
+    Tasks.scope_exit(frame)
+}
+
+test "StackTasks: 20,000 leaves under 200 forks each run once" {
+    let hits = ScopeCell { cell: 0u64 }
+    provide { Tasks = StackTasks } { stack_tree(200u64, 100u64, cell_addr(hits)) }
+    assert cell_load(hits, .Acquire) == 20000u64
+}
+
+/// Raises the word at `at` to `v` if it is lower, against other threads doing the same.
+priv fn stack_raise_to(at: u64, v: u64) {
+    loop {
+        let have = std.rt.atomic_load_at<u64>(at, .Acquire)
+        if have >= v { break }
+        if std.rt.atomic_cas_at<u64>(at, have, v, .AcqRel, .Acquire).1 { break }
+    }
+}
+
+test "StackTasks: scope(max_concurrency = 2) never has more than two children live" {
+    let live = ScopeCell { cell: 0u64 }
+    let peak = ScopeCell { cell: 0u64 }
+    let done = ScopeCell { cell: 0u64 }
+    let live_at = cell_addr(live)
+    let peak_at = cell_addr(peak)
+    let done_at = cell_addr(done)
+    provide { Tasks = StackTasks } {
+        scope(max_concurrency = 2) {
+            let kids: Vec<Task<(), NoError>> = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..6u64 {
+                kids.push_linear(fork {
+                    let now = std.rt.atomic_fetch_add_at<u64>(live_at, 1u64, .AcqRel) + 1u64
+                    stack_raise_to(peak_at, now)
+                    for _ in 0..3u64 { std.rt.stack_sched_yield() }
+                    let _ = std.rt.atomic_fetch_sub_at<u64>(live_at, 1u64, .AcqRel)
+                    let _ = std.rt.atomic_fetch_add_at<u64>(done_at, 1u64, .AcqRel)
+                })
+            }
+            kids.drain_with(|move t: Task<(), NoError>| -> () { let _ = Task.join(move t) })
+        }
+    }
+    assert cell_load(done, .Acquire) == 6u64
+    let top = cell_load(peak, .Acquire)
+    assert top >= 1u64 && top <= 2u64
+    // One thread interleaves the yielding children, so two are live at once; several carriers may
+    // finish each before the next starts.
+    if stack_tasks_real() && std.rt.stack_sched_width() == 1u64 { assert top == 2u64 }
+    if !stack_tasks_real() { assert top == 1u64 }
+}
+
+test "StackTasks: cancelling a task stops its sibling's wait, and the scope's exit waits for both" {
+    if !stack_tasks_real() { return () }
+    let rounds = ScopeCell { cell: 0u64 }
+    let rounds_at = cell_addr(rounds)
+    provide { Tasks = StackTasks } {
+        scope {
+            let spin = fork {
+                while !scope_cancelled() {
+                    let _ = std.rt.atomic_fetch_add_at<u64>(rounds_at, 1u64, .AcqRel)
+                    std.rt.stack_sched_yield()
+                }
+            }
+            let stop = fork { while std.rt.atomic_load_at<u64>(rounds_at, .Acquire) < 5u64 { std.rt.stack_sched_yield() } }
+            let _ = Task.join(move stop)
+            Task.cancel(move spin)
+        }
+    }
+    assert cell_load(rounds, .Acquire) >= 5u64
+}
+
+priv fn stack_ponger(req: std.sync.Channel<u64>, resp: std.sync.Channel<u64>) {
+    loop {
+        let v = req.recv() ?? break
+        let _ = resp.send(v * 3u64 + 1u64)
+    }
+}
+
+priv fn stack_pinger(req: std.sync.Channel<u64>, resp: std.sync.Channel<u64>, rounds: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0..rounds {
+        let _ = req.send(i)
+        acc = acc + (resp.recv() ?? 0u64)
+    }
+    req.close()
+    acc
+}
+
+test "StackTasks: two tasks ping-pong over capacity-1 channels" {
+    if !stack_tasks_real() { return () }
+    let req = std.sync.Channel.new<u64>(1u64)
+    let resp = std.sync.Channel.new<u64>(1u64)
+    let sum = provide { Tasks = StackTasks } {
+        scope {
+            let pong = fork { stack_ponger(req, resp) }
+            let ping = fork { stack_pinger(req, resp, 1000u64) }
+            pong.join_ok()
+            ping.join_ok()
+        }
+    }
+    req.release()
+    resp.release()
+    // Each round i gives back 3i + 1.
+    assert sum == 3u64 * (999u64 * 1000u64 / 2u64) + 1000u64
+}
+
+test "StackTasks: tasks contending for a Mutex across yields each get it in turn" {
+    if !stack_tasks_real() { return () }
+    let m = std.sync.Mutex.new<u64>(0u64)
+    provide { Tasks = StackTasks } {
+        scope {
+            let kids: Vec<Task<(), NoError>> = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..4u64 {
+                kids.push_linear(fork {
+                    for _ in 0..25u64 {
+                        m.with(|mut v: u64| -> () {
+                            let before = v
+                            std.rt.stack_sched_yield()
+                            v = before + 1u64
+                        })
+                    }
+                })
+            }
+            kids.drain_with(|move t: Task<(), NoError>| -> () { let _ = Task.join(move t) })
+        }
+    }
+    assert std.sync.Mutex.into_inner<u64>(move m) == 100u64
+}
+
+/// Sleeps 200 ms of real time (the test below measures that the sleeps overlap, so a virtual clock
+/// would prove nothing) and counts a sleep that was not cancelled at `woke_at`.
+priv fn stack_nap_200ms(woke_at: u64) needs { Tasks } {
+    if (try std.tasks.sleep(std.time.millis(200))).is_ok() { let _ = std.rt.atomic_fetch_add_at<u64>(woke_at, 1u64, .AcqRel) }
+}
+
+test "StackTasks: fifty 200 ms sleeps overlap" {
+    if !stack_tasks_real() { return () }
+    let woke = ScopeCell { cell: 0u64 }
+    let woke_at = cell_addr(woke)
+    let start = std.rt.monotonic_ns()
+    provide { Tasks = StackTasks } {
+        scope {
+            let sleepers: Vec<Task<(), NoError>> = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..50u64 {
+                sleepers.push_linear(fork {
+                    stack_nap_200ms(woke_at)
+                })
+            }
+            sleepers.drain_with(|move t: Task<(), NoError>| -> () { let _ = Task.join(move t) })
+        }
+    }
+    let took = std.rt.monotonic_ns() - start
+    assert cell_load(woke, .Acquire) == 50u64
+    assert took >= 200_000_000u64 && took < 1_500_000_000u64
+}
+
+/// One stage of the sieve: the first number to arrive is a prime; every later one it does not
+/// divide goes on to the next stage (the last stage keeps none).
+priv fn stack_sieve_stage(inp: std.sync.Channel<u64>, out: std.sync.Channel<u64>, last: bool, primes_at: u64) {
+    let p = inp.recv() ?? 0u64
+    if p != 0u64 {
+        let _ = std.rt.atomic_fetch_add_at<u64>(primes_at, 1u64, .AcqRel)
+        loop {
+            let v = inp.recv() ?? break
+            if !last && v % p != 0u64 { let _ = out.send(v) }
+        }
+    }
+    out.close()
+}
+
+/// How many of the first `stages` primes are below `n`, by a pipeline of one task per prime
+/// joined by capacity-16 channels. (A stage cannot fork the next itself: the native link refuses
+/// a fork body that calls the function it is in.)
+priv fn stack_sieve(n: u64, stages: u64) -> u64 {
+    let primes = ScopeCell { cell: 0u64 }
+    let primes_at = cell_addr(primes)
+    let chans: Vec<std.sync.Channel<u64>> = Vec.new_linear<std.sync.Channel<u64>>()
+    for _ in 0..stages + 1u64 { chans.push_linear(std.sync.Channel.new<u64>(16u64)) }
+    provide { Tasks = StackTasks } {
+        scope {
+            let stage_tasks: Vec<Task<(), NoError>> = Vec.new_linear<Task<(), NoError>>()
+            for i in 0..stages {
+                stage_tasks.push_linear(fork { stack_sieve_stage(chans[i], chans[i + 1u64], i + 1u64 == stages, primes_at) })
+            }
+            for v in 2u64..n { let _ = chans[0].send(v) }
+            chans[0].close()
+            stage_tasks.drain_with(|move t: Task<(), NoError>| -> () { let _ = Task.join(move t) })
+        }
+    }
+    chans.drain_with(|move c: std.sync.Channel<u64>| -> () { c.release() })
+    cell_load(primes, .Acquire)
+}
+
+test "StackTasks: a sieve with one task per prime finds the 303 primes below 2000" {
+    if !stack_tasks_real() { return () }
+    assert stack_sieve(2000u64, 303u64) == 303u64
+}
+
+/// The acceptance run of `docs/features/stackful-tasks.md`: 2262 tasks, each parked on a channel
+/// most of the time, over the carriers. `PoolTasks` hangs here at its carrier limit.
+test "StackTasks: a sieve with one task per prime finds the 2262 primes below 20000" {
+    if !stack_tasks_real() { return () }
+    assert stack_sieve(20000u64, 2262u64) == 2262u64
+}
+
+/// Echoes what the connection `raw` sends until it closes, then closes it.
+priv fn stack_echo_conn(raw: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn: std.os.Fd = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move conn)
+    loop {
+        let got = std.bytes.Bytes.new()
+        if std.sys.Net.recv(conn, mut got)? == 0 { break }
+        std.sys.Net.send(conn, got.view_of())?
+    }
+}
+
+/// Connects to `port`, sends `msg`, and answers whether the same bytes came back.
+priv fn stack_echo_client(port: u16, msg: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move conn)
+    let want = std.bytes.of_str(msg)
+    std.sys.Net.send(conn, want.view_of())?
+    let back = std.bytes.Bytes.new()
+    while back.len() < msg.len() {
+        if std.sys.Net.recv(conn, mut back)? == 0 { break }
+    }
+    back.view_of().eq(want.view_of())
+}
+
+/// Accepts up to `n` connections on the listener `raw` (stopping at a failed `accept`), each served
+/// by a task of its own.
+priv fn stack_echo_server(raw: i32, n: u64) needs { std.sys.Net, Tasks } {
+    let listener: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move listener) }
+    scope {
+        let conns: Vec<Task<(), std.sys.IoError>> = Vec.new_linear<Task<(), std.sys.IoError>>()
+        for _ in 0..n {
+            let .Ok(accepted) = try std.sys.Net.accept(listener) else { break }
+            let conn = std.os.into_raw(move accepted)
+            conns.push_linear(fork { stack_echo_conn(conn)? })
+        }
+        conns.drain_with(|move t: Task<(), std.sys.IoError>| -> () { let _ = Task.join(move t) })
+    }
+}
+
+/// How many of `n` clients get their own message back from an echo server, each connection a task
+/// on either side.
+priv fn stack_echo_round(n: u64) -> u64 fails { std.sys.IoError } {
+    provide { std.sys.Net.Live, Tasks = StackTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1024 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let raw = listener.borrow().raw_fd()
+        scope {
+            let server = fork { stack_echo_server(raw, n) }
+            let clients: Vec<Task<bool, std.sys.IoError>> = Vec.new_linear<Task<bool, std.sys.IoError>>()
+            for i in 0..n { clients.push_linear(fork { stack_echo_client(port, "hello from client $i")? }) }
+            let good: u64 = 0u64
+            clients.drain_with(|move t: Task<bool, std.sys.IoError>| -> () {
+                let r: std.Result<bool, std.sys.IoError> = Task.join(move t)
+                if r is .Ok(true) { good = good + 1u64 }
+            })
+            let _ = Task.join(move server)
+            good
+        }
+    }
+}
+
+test "StackTasks: an echo server and its clients, one task per connection, wait on sockets as tasks" {
+    if !stack_tasks_real() { return () }
+    assert stack_echo_round(20u64)? == 20u64
+}
+
+/// The acceptance run of `docs/features/stackful-tasks.md`: 1000 connections at once on the carriers.
+test "StackTasks: an echo server serves 1000 connections, one task each" {
+    if !stack_tasks_real() { return () }
+    assert stack_echo_round(1000u64)? == 1000u64
+}
+
+/// Sum of `1..=n` the slow way, so a task stack holds `n` real frames.
+priv fn stack_deep_add(n: u64) -> u64 {
+    if n == 0u64 { return 0u64 }
+    n + stack_deep_add(std.u64.black_box(n - 1u64))
+}
+
+/// Whether this call is the first to set the word at `at`.
+priv fn stack_claim(at: u64) -> bool {
+    let (_, won) = std.rt.atomic_cas_at<u64>(at, 0u64, 1u64, .AcqRel, .Acquire)
+    won
+}
+
+/// A carrier's crash path runs on its own `sigaltstack`: a task that overflows its stack on a
+/// carrier gets the same report as on the forking thread, naming the overflow and the task's frames.
+@target(os: "linux")
+test "StackTasks: overflowing a task stack on a carrier reports a stack overflow" {
+    if !stack_tasks_real() || std.rt.stack_sched_width() < 2u64 { return () }
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, msg) = std.r#test.child_report(|| {
+            let root = task_tid()
+            let sink = ScopeCell { cell: 0u64 }
+            let sink_at = cell_addr(sink)
+            // One task overflows, so one crash report is written.
+            let claim = ScopeCell { cell: 0u64 }
+            let claim_at = cell_addr(claim)
+            provide { Tasks = StackTasks } {
+                scope {
+                    let kids: Vec<Task<(), NoError>> = Vec.new_linear<Task<(), NoError>>()
+                    for _ in 0..std.rt.stack_sched_width() {
+                        kids.push_linear(fork {
+                            if task_tid() != root && stack_claim(claim_at) {
+                                std.rt.atomic_store_at<u64>(sink_at, stack_deep_add(100000000u64), .Relaxed)
+                            }
+                        })
+                    }
+                    kids.drain_with(|move t: Task<(), NoError>| -> () { let _ = Task.join(move t) })
+                }
+            }
+        })?
+        assert (status & 127i32) == 11i32
+        assert msg.contains("possible stack overflow") && msg.contains("stack_deep_add")
+    }
+}
+
+/// Sleeps 50 ms, then sends `v` on `ch`.
+priv fn stack_late_send(ch: std.sync.Channel<u64>, v: u64) needs { Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(50))
+    let _ = ch.send(v)
+}
+
+/// A wake skips the kernel only while no thread is asleep there: the forking thread, with no task
+/// of its own left, blocks in the kernel on a channel the carriers' tasks send on later.
+test "StackTasks: a thread blocked in the kernel gets a task's wake" {
+    if !stack_tasks_real() || std.rt.stack_sched_width() < 2u64 { return () }
+    let root = task_tid()
+    let width = std.rt.stack_sched_width()
+    let ch = std.sync.Channel.new<u64>(256u64)
+    let got: u64 = provide { Tasks = StackTasks } {
+        scope {
+            let kids: Vec<Task<(), NoError>> = Vec.new_linear<Task<(), NoError>>()
+            for _ in 0..(2u64 * width) {
+                kids.push_linear(fork { if task_tid() != root { stack_late_send(ch, 1u64) } })
+            }
+            // Each fork either runs here at once or sends from a carrier after 50 ms.
+            let carried = 2u64 * width - 2u64
+            let sum: u64 = 0u64
+            for _ in 0..carried { sum = sum + (ch.recv() ?? 0u64) }
+            kids.drain_with(|move t: Task<(), NoError>| -> () { let _ = Task.join(move t) })
+            sum
+        }
+    }
+    ch.release()
+    assert got == 2u64 * width - 2u64
+}

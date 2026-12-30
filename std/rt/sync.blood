@@ -6771,10 +6771,12 @@ priv fn pool_worker_recover(slot: u64, ctx_a: u64, step_trap: u8) {
 }
 
 /// The OS-thread entry of every pool-owned thread (`pthread_create` / [[pool_worker_main_win]]):
-/// dispatches on its argument to a compute carrier ([[pool_worker_run]]), a `std.rt.OffPoolTasks` worker
+/// dispatches on its argument to a compute carrier ([[pool_worker_run]]), a `StackTasks` carrier
+/// ([[stack_carrier_main]]), a `std.rt.OffPoolTasks` worker
 /// ([[blocking_worker_main_on]], bound to the page tagged in its argument, or the root page for the
-/// legacy [[BLOCKING_ENTRY_ARG]]) or the rescue thread ([[pool_rescue_main]]). Each ends with
-/// [[pool_thread_exit_hook]], so a budget unit it still owes is released only after it has exited.
+/// legacy [[BLOCKING_ENTRY_ARG]]) or the rescue thread ([[pool_rescue_main]]). Each but the `StackTasks`
+/// carrier, which runs for the life of the process, ends with [[pool_thread_exit_hook]], so a budget
+/// unit it still owes is released only after it has exited.
 @c_fn("blood_rt_pool_entry") @overflow(trap)
 pub fn pool_thread_entry(arg: u64) -> u64 {
     defer if std.rt.lockdep_active_tls() { std.rt.lockdep_thread_exit() };
@@ -6783,6 +6785,7 @@ pub fn pool_thread_entry(arg: u64) -> u64 {
         let tag: u64 = arg & 3;
         if tag == POOL_RESCUE_ARG_TAG { return pool_rescue_main(arg - tag) }
         if tag == POOL_BLOCKING_ARG_TAG { return blocking_worker_main_on(arg - tag, true) }
+        if tag == POOL_STACK_ARG_TAG { return stack_carrier_main(arg - tag) }
     }
     pool_worker_run(arg, true)
 }

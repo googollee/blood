@@ -14,6 +14,10 @@
 /// [[task_stack_resume]] moves the thread-locals between them and TLS around each switch. A job
 /// therefore has its own arena block, scope chain and drop queues; the block is freed when the job
 /// ends.
+///
+/// Under `--asan` or `--tsan`, every switch also tells the sanitizer the stack changed
+/// (`__sanitizer_start_switch_fiber` and its pair; one TSan fibre per job), so it tracks each
+/// stack on its own ([[stack_fiber_hooks]]).
 namespace std.rt;
 
 priv shareable extern service StackSwitchSys {
@@ -48,8 +52,116 @@ priv const STK_ENV: u64 = 24u64;
 priv const STK_MAP: u64 = 32u64;
 priv const STK_MAP_BYTES: u64 = 40u64;
 priv const STK_DONE: u64 = 48u64;
+/// Words the scheduler (`std/rt/stack_sched.blood`) keeps: the scope `live` word the job counts
+/// on, the next task in the ready queue or the free list, and the task's id.
+pub const STK_LIVE: u64 = 56u64;
+pub const STK_NEXT: u64 = 64u64;
+pub const STK_ID: u64 = 72u64;
+/// Words the sanitizer fibre hooks keep ([[stack_fiber_hooks]]): ASan's fake-stack handle for
+/// the task and for its resumer, the resumer's stack as ASan reports it, and TSan's fibre for the
+/// task and for its resumer.
+priv const STK_ASAN_TASK_FAKE: u64 = 128u64;
+priv const STK_ASAN_BACK_FAKE: u64 = 136u64;
+priv const STK_BACK_BOTTOM: u64 = 144u64;
+priv const STK_BACK_SIZE: u64 = 152u64;
+priv const STK_TSAN_TASK: u64 = 160u64;
+priv const STK_TSAN_BACK: u64 = 168u64;
 /// Bytes of the control block, a multiple of 16 so the stack below it starts aligned.
-priv const STK_CTL_BYTES: u64 = 64u64;
+priv const STK_CTL_BYTES: u64 = 192u64;
+
+/// The sanitizer fibre entry points, called through their addresses because a plain build has
+/// none of them.
+priv shareable extern service StackFiberCall {
+    /// `__sanitizer_start_switch_fiber(save, bottom, size)`.
+    @indirect fn start_switch(fp: u64, save: u64, bottom: u64, size: u64);
+    /// `__sanitizer_finish_switch_fiber(save, bottom_out, size_out)`.
+    @indirect fn finish_switch(fp: u64, save: u64, bottom_out: u64, size_out: u64);
+    /// `__tsan_get_current_fiber()`.
+    @indirect fn current(fp: u64) -> u64;
+    /// `__tsan_create_fiber(flags)`.
+    @indirect fn create(fp: u64, flags: u32) -> u64;
+    /// `__tsan_destroy_fiber(fiber)`.
+    @indirect fn destroy(fp: u64, fiber: u64);
+    /// `__tsan_switch_to_fiber(fiber, flags)`.
+    @indirect fn switch_to(fp: u64, fiber: u64, flags: u32);
+}
+
+/// Words of the fibre-hook table at [[ROOT_STACK_FIBER_HOOKS]]: whether it is filled in, then
+/// each entry point's address, `0` when the image lacks it.
+priv const FIBER_READY: u64 = 0u64;
+priv const FIBER_ASAN_START: u64 = 8u64;
+priv const FIBER_ASAN_FINISH: u64 = 16u64;
+priv const FIBER_TSAN_CURRENT: u64 = 24u64;
+priv const FIBER_TSAN_CREATE: u64 = 32u64;
+priv const FIBER_TSAN_DESTROY: u64 = 40u64;
+priv const FIBER_TSAN_SWITCH: u64 = 48u64;
+priv const FIBER_BYTES: u64 = 64u64;
+
+/// The fibre-hook table, filled in on first use: each sanitizer's runtime exports its entry points,
+/// so `dlsym` finds them in an `--asan` or `--tsan` image and nowhere else. Racing first callers
+/// all write the same addresses. `0` when the table cannot be mapped, which leaves the hooks off.
+priv fn stack_fiber_hooks() -> u64 {
+    let t = map_table_once(root_at(ROOT_STACK_FIBER_HOOKS), FIBER_BYTES)
+    if t == 0u64 || atomic_load_at<u64>(t + FIBER_READY, std.sync.Ordering.Acquire) != 0u64 { return t }
+    let asan_start = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__sanitizer_start_switch_fiber")
+    let asan_finish = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__sanitizer_finish_switch_fiber")
+    let both = asan_start != 0u64 && asan_finish != 0u64
+    rt_store_u64(t, FIBER_ASAN_START, if both { asan_start } else { 0u64 })
+    rt_store_u64(t, FIBER_ASAN_FINISH, if both { asan_finish } else { 0u64 })
+    let current = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__tsan_get_current_fiber")
+    let create = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__tsan_create_fiber")
+    let destroy = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__tsan_destroy_fiber")
+    let switch = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__tsan_switch_to_fiber")
+    let all = current != 0u64 && create != 0u64 && destroy != 0u64 && switch != 0u64
+    rt_store_u64(t, FIBER_TSAN_CURRENT, if all { current } else { 0u64 })
+    rt_store_u64(t, FIBER_TSAN_CREATE, if all { create } else { 0u64 })
+    rt_store_u64(t, FIBER_TSAN_DESTROY, if all { destroy } else { 0u64 })
+    rt_store_u64(t, FIBER_TSAN_SWITCH, if all { switch } else { 0u64 })
+    atomic_store_at<u64>(t + FIBER_READY, 1u64, std.sync.Ordering.Release)
+    t
+}
+
+/// The address of hook word `at`, `0` when that sanitizer is not in the image.
+priv fn stack_fiber_fp(at: u64) -> u64 {
+    let t = stack_fiber_hooks()
+    if t == 0u64 { 0u64 } else { rt_load_u64(t, at) }
+}
+
+/// Tells ASan the stack is about to change to the `size` bytes at `bottom`. `save` is where the
+/// leaving side's fake stack is kept, or `0` when that side never runs again.
+priv fn asan_switch_start(save: u64, bottom: u64, size: u64) {
+    let fp = stack_fiber_fp(FIBER_ASAN_START)
+    if fp != 0u64 { provide { StackFiberCall } { StackFiberCall.start_switch(fp, save, bottom, size) } }
+}
+
+/// Tells ASan the switch has landed, with the fake stack kept at `save` (`0` on a first entry);
+/// with `ctl` non-zero, the stack it came from is written to the control block's resumer words.
+priv fn asan_switch_finish(save: u64, ctl: u64) {
+    let fp = stack_fiber_fp(FIBER_ASAN_FINISH)
+    if fp == 0u64 { return }
+    let keep = if save == 0u64 { 0u64 } else { rt_load_u64(save, 0u64) }
+    let bottom = if ctl == 0u64 { 0u64 } else { ctl + STK_BACK_BOTTOM }
+    let size = if ctl == 0u64 { 0u64 } else { ctl + STK_BACK_SIZE }
+    provide { StackFiberCall } { StackFiberCall.finish_switch(fp, keep, bottom, size) }
+}
+
+/// Gives the task at `ctl` a fresh TSan fibre, if TSan is in the image.
+priv fn tsan_fiber_new(ctl: u64) {
+    let fp = stack_fiber_fp(FIBER_TSAN_CREATE)
+    let fiber = if fp == 0u64 { 0u64 } else { provide { StackFiberCall } { StackFiberCall.create(fp, 0u32) } }
+    rt_store_u64(ctl, STK_TSAN_TASK, fiber)
+}
+
+/// Ends the task's TSan fibre at `ctl`, if it has one. Not on that fibre.
+priv fn tsan_fiber_end(ctl: u64) {
+    let fiber = rt_load_u64(ctl, STK_TSAN_TASK)
+    if fiber == 0u64 { return }
+    let fp = stack_fiber_fp(FIBER_TSAN_DESTROY)
+    provide { StackFiberCall } { StackFiberCall.destroy(fp, fiber) }
+    rt_store_u64(ctl, STK_TSAN_TASK, 0u64)
+}
+/// The largest closure packet [[task_stack_start]] copies onto a task stack.
+pub const TASK_STACK_MAX_PACKET: u64 = 4096u64;
 
 /// Bytes of one context block, rounded up to 16.
 priv fn stack_ctx_bytes() -> u64 {
@@ -72,7 +184,15 @@ priv const STK_FINISHED: u64 = 1u64;
 /// host refuses the mapping. Nothing runs until [[task_stack_resume]]. The closure must outlive the
 /// stack's last resume.
 pub fn task_stack_new(bytes: u64, code: u64, env: u64) -> u64 {
-    if !std.os.linux() { return 0u64 }
+    let ctl = task_stack_map(bytes)
+    if ctl != 0u64 { task_stack_start(ctl, code, env, 0u64) }
+    ctl
+}
+
+/// Maps a task stack of `bytes` (rounded up to whole pages) with nothing to run yet, and returns
+/// its control block, or `0` when the host refuses the mapping or has no stack switch.
+pub fn task_stack_map(bytes: u64) -> u64 {
+    if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return 0u64 }
     let stack = (bytes + TASK_STACK_GUARD_BYTES - 1u64) & ~(TASK_STACK_GUARD_BYTES - 1u64)
     let map_bytes = stack + TASK_STACK_GUARD_BYTES + ((STK_CTL_BYTES + 2u64 * stack_ctx_bytes() + TASK_STACK_GUARD_BYTES - 1u64) & ~(TASK_STACK_GUARD_BYTES - 1u64))
     let map: u64 = provide { std.rt.RtSys } {
@@ -85,17 +205,31 @@ pub fn task_stack_new(bytes: u64, code: u64, env: u64) -> u64 {
         return 0u64
     }
     let ctl = map + map_bytes - STK_CTL_BYTES
+    rt_store_u64(ctl, STK_MAP, map)
+    rt_store_u64(ctl, STK_MAP_BYTES, map_bytes)
+    rt_store_u64(ctl, STK_DONE, 1u64)
+    ctl
+}
+
+/// Readies the mapped stack at `ctl`, fresh or finished, to run `code(env)` from its first frame
+/// with a fresh thread's runtime state. With `pay` non-zero, the `pay` bytes at `env` (a closure
+/// packet, at most [[TASK_STACK_MAX_PACKET]]) are copied to the top of the stack and the job reads
+/// the copy, so the caller's packet may die first; with `pay` zero, the job reads `env` itself.
+pub fn task_stack_start(ctl: u64, code: u64, env: u64, pay: u64) {
+    let top = stack_task_ctx(ctl) - ((pay + 15u64) & ~15u64)
+    let at = if pay == 0u64 { env } else { top }
+    for i: u64 in 0u64..pay { rt_store_u8(top, i, rt_load_u8(env, i)) }
     if false { let _ = stack_entry(0u64) }
     let entry = std.ffi.CFn.raw(provide { StackEntrySys } { StackEntrySys.entry() })
     rt_store_u64(ctl, STK_BACK_SP, 0u64)
-    rt_store_u64(ctl, STK_TASK_SP, provide { StackSwitchSys } { StackSwitchSys.first_frame(stack_task_ctx(ctl), entry, ctl) })
+    rt_store_u64(ctl, STK_TASK_SP, provide { StackSwitchSys } { StackSwitchSys.first_frame(top, entry, ctl) })
     rt_store_u64(ctl, STK_CODE, code)
-    rt_store_u64(ctl, STK_ENV, env)
-    rt_store_u64(ctl, STK_MAP, map)
-    rt_store_u64(ctl, STK_MAP_BYTES, map_bytes)
+    rt_store_u64(ctl, STK_ENV, at)
     rt_store_u64(ctl, STK_DONE, 0u64)
     provide { StackSwitchSys } { StackSwitchSys.ctx_init(stack_task_ctx(ctl)) }
-    ctl
+    rt_store_u64(ctl, STK_ASAN_TASK_FAKE, 0u64)
+    rt_store_u64(ctl, STK_ASAN_BACK_FAKE, 0u64)
+    tsan_fiber_new(ctl)
 }
 
 /// Runs the task at `ctl` until it suspends or its job finishes, and returns whether it finished.
@@ -106,26 +240,49 @@ pub fn task_stack_resume(ctl: u64) -> bool {
     let to = rt_load_u64(ctl, STK_TASK_SP)
     let mine = stack_task_ctx(ctl)
     let back = stack_back_ctx(ctl)
-    let got = provide { StackSwitchSys } {
+    // TSan keeps a call stack per fibre, so each `__tsan_switch_to_fiber` sits in the frame that
+    // switches: a helper would return on the other fibre's call stack.
+    let tsan_switch = stack_fiber_fp(FIBER_TSAN_SWITCH)
+    let tsan_back = if tsan_switch == 0u64 { 0u64 } else {
+        provide { StackFiberCall } { StackFiberCall.current(stack_fiber_fp(FIBER_TSAN_CURRENT)) }
+    }
+    let tsan_task = rt_load_u64(ctl, STK_TSAN_TASK)
+    rt_store_u64(ctl, STK_TSAN_BACK, tsan_back)
+    let low = task_stack_low(ctl)
+    let got = provide { StackSwitchSys, StackFiberCall } {
         StackSwitchSys.ctx_save(back)
         StackSwitchSys.ctx_restore(mine)
+        asan_switch_start(ctl + STK_ASAN_BACK_FAKE, low, mine - low)
+        if tsan_task != 0u64 { StackFiberCall.switch_to(tsan_switch, tsan_task, 0u32) }
         let got = StackSwitchSys.switch_to(ctl + STK_BACK_SP, to, STK_SUSPENDED)
+        // A finished job comes back still on its own fibre; a suspended one switched first.
+        if got == STK_FINISHED && tsan_task != 0u64 { StackFiberCall.switch_to(tsan_switch, tsan_back, 0u32) }
+        asan_switch_finish(ctl + STK_ASAN_BACK_FAKE, 0u64)
         StackSwitchSys.ctx_save(mine)
         StackSwitchSys.ctx_restore(back)
         got
     }
+    if got == STK_FINISHED { tsan_fiber_end(ctl) }
     got == STK_FINISHED
 }
 
 /// On the task at `ctl`: switches back to whoever resumed it, and returns at the next resume.
 pub fn task_stack_suspend(ctl: u64) {
     let back = rt_load_u64(ctl, STK_BACK_SP)
-    let _ = provide { StackSwitchSys } { StackSwitchSys.switch_to(ctl + STK_TASK_SP, back, STK_SUSPENDED) }
+    let tsan_switch = stack_fiber_fp(FIBER_TSAN_SWITCH)
+    let tsan_back = rt_load_u64(ctl, STK_TSAN_BACK)
+    asan_switch_start(ctl + STK_ASAN_TASK_FAKE, rt_load_u64(ctl, STK_BACK_BOTTOM), rt_load_u64(ctl, STK_BACK_SIZE))
+    provide { StackSwitchSys, StackFiberCall } {
+        if tsan_switch != 0u64 && tsan_back != 0u64 { StackFiberCall.switch_to(tsan_switch, tsan_back, 0u32) }
+        let _ = StackSwitchSys.switch_to(ctl + STK_TASK_SP, back, STK_SUSPENDED)
+    }
+    asan_switch_finish(ctl + STK_ASAN_TASK_FAKE, ctl)
 }
 
 /// Unmaps the task stack at `ctl`. A task that has not finished loses its stack with its frames.
 pub fn task_stack_free(ctl: u64) {
     if ctl == 0u64 { return }
+    tsan_fiber_end(ctl)
     let map = rt_load_u64(ctl, STK_MAP)
     let map_bytes = rt_load_u64(ctl, STK_MAP_BYTES)
     let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(map, map_bytes) }
@@ -141,11 +298,13 @@ pub fn task_stack_low(ctl: u64) -> u64 { rt_load_u64(ctl, STK_MAP) + TASK_STACK_
 @c_fn("blood_rt_stack_entry")
 pub fn stack_entry(ctl: u64) -> u64 {
     if ctl == 0u64 { return STK_FINISHED }
+    asan_switch_finish(0u64, ctl)
     let code = rt_load_u64(ctl, STK_CODE)
     let env = rt_load_u64(ctl, STK_ENV)
     provide { JobSys } { JobSys.run(code, env) };
     provide { StackSwitchSys } { StackSwitchSys.arena_free() }
     rt_store_u64(ctl, STK_DONE, 1u64)
+    asan_switch_start(0u64, rt_load_u64(ctl, STK_BACK_BOTTOM), rt_load_u64(ctl, STK_BACK_SIZE))
     STK_FINISHED
 }
 

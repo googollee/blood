@@ -1,0 +1,86 @@
+/// `StackTasks`: every fork a job on its own task stack, the jobs spread over carrier threads
+/// ([[std.rt.stack_sched_spawn]]).
+namespace std.tasks;
+
+/// Stackful tasks: each fork runs on a stack of its own ([[std.rt.STACK_TASK_BYTES]]). A thread's
+/// forks go in turn to itself and to `width() - 1` carrier threads started with the first fork, and
+/// a job stays on the thread it starts on. A task gives its thread up when it waits (a join, a scope
+/// exit, a `Channel`, a `Mutex`, `sleep` and anything else that parks through `std.rt.park_u32`) or
+/// calls `yield_now`, and gets it back once the thing it waits for has happened; the job keeps its
+/// own arena, scopes and cancellation across that. Scheduling is cooperative: a job that computes
+/// without waiting holds its thread. `width()` and `carrier_limit()` are the number of carriers
+/// ([[std.rt.stack_sched_width]]).
+///
+/// Only x86-64 Linux has task stacks; elsewhere a fork runs at once on the forking stack. Under the
+/// VM's fibers it runs as [[Tasks.Deterministic]] does. A program asks for it by name:
+/// `provide { std.tasks.StackTasks } { ... }`.
+pub layer StackTasks: Tasks {
+    fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64) }
+    fn scope_exit(frame: ScopeFrame) { if std.rt.fibers_active() { det_scope_exit(frame) } else { stack_scope_exit(frame) } }
+    fn scope_context(next: Option<CancelToken>) -> CancelToken { std.rt.exchange_scope(next) }
+    fn token(frame: ScopeFrame) -> CancelToken { ScopeFrame.token(frame) }
+    fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> {
+        if std.rt.fibers_active() {
+            det_task_done(scope_task_cancel_key(frame), det_fork_id(frame, job))
+        } else {
+            det_task_done(scope_task_cancel_key(frame), stack_fork_id(frame, job))
+        }
+    }
+    fn join(task_id: u64, cell: TaskCell) { if std.rt.fibers_active() { fiber_join(task_id) } else { stack_join(task_id, cell.addr) } }
+    fn join_raw(move task: Task<(), NoError>) { if std.rt.fibers_active() { det_join_raw(move task) } else { stack_join_raw(move task) } }
+    fn cancel(token: CancelToken) { if std.rt.fibers_active() { det_cancel(token) } else { native_cancel(token) } }
+    fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
+    fn yield_now(frame: ScopeFrame) -> u64 { if std.rt.fibers_active() { det_yield(frame) } else { std.rt.stack_sched_yield(); det_yield_rng(frame) } }
+    fn width() -> u64 { if std.rt.fibers_active() { 1u64 } else { std.rt.stack_sched_width() } }
+    fn carrier_limit() -> u64 { if std.rt.fibers_active() { std.rt.POOL_SLOTS } else { std.rt.stack_sched_width() } }
+}
+
+/// Counts `job` on the scope (past `max_concurrency`, the owner first waits for a slot) and queues
+/// it on a task stack. With no stack to be had, the job runs at once on this stack.
+priv fn stack_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
+    let cap: u64 = frame.max_concurrency ?? 0u64
+    if cap > 0u64 && task_tid() == frame.owner {
+        std.rt.stack_sched_wait(cell_addr(frame.live), || -> bool { (cell_load(frame.live, .Acquire) & POOL_LIVE_COUNT) < cap || det_scope_closed(frame) })
+    }
+    let _ = cell_add(frame.live, 1u64, std.sync.Ordering.AcqRel)
+    let live_addr = cell_addr(frame.live)
+    let (code, env, pay) = job_parts(job)
+    let id = std.rt.stack_sched_spawn(live_addr, code, env, pay)
+    if id != 0u64 { return id }
+    job()
+    det_release(live_addr)
+    std.rt.alloc_unique_id()
+}
+
+/// Waits for the task `task_id`: for its outcome box at `cell` to be published, or (a raw task,
+/// `cell` zero) for its job to end.
+priv fn stack_join(task_id: u64, cell: u64) {
+    if cell != 0u64 {
+        std.rt.stack_sched_wait(task_id, || -> bool { (std.rt.atomic_load_at<u64>(cell, std.sync.Ordering.Acquire) & (TASK_BOX_DONE | TASK_BOX_INTERRUPTED)) != 0u64 })
+    } else {
+        std.rt.stack_sched_wait(task_id, || -> bool { !std.rt.stack_sched_alive(task_id) })
+    }
+}
+
+priv fn stack_join_raw(move task: Task<(), NoError>) {
+    let d = task_unwrap<(), NoError>(move task)
+    let tid = d.task_id
+    let slot = task_into_slot<(), NoError>(move d)
+    let cell = task_slot_cell<(), NoError>(slot)
+    stack_join(tid, cell.addr)
+    if slot is TaskSlot.Boxed { .. } { let _ = task_take_slot<(), NoError>(move slot) }
+}
+
+/// [[det_scope_exit]] for task stacks: cancel when asked, then let the scope's jobs run until none
+/// is live.
+priv fn stack_scope_exit(frame: ScopeFrame) {
+    det_owner_check(task_tid() == frame.owner)
+    if frame.outer_mask != 0u64 { std.rt.interrupt_shield_leave(frame.outer_mask) }
+    if frame.on_exit is .Cancel {
+        cell_store(frame.cancel_cell, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
+        det_cancel_hub_fire_at(cancel_hub_slot_addr(frame.hub))
+    }
+    std.rt.stack_sched_wait(cell_addr(frame.live), || -> bool { (cell_load(frame.live, std.sync.Ordering.Acquire) & POOL_LIVE_COUNT) == 0u64 })
+    std.rt.retire_cancel_hub(frame.hub)
+    if std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64 { std.rt.task_box_reap_tls() }
+}

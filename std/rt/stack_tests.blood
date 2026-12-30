@@ -194,3 +194,30 @@ test "interleaved tasks and their resumer each keep their own arena" {
     assert rt_load_u64(cell, 16u64) == 0u64 && rt_load_u64(cell, 24u64) == 0u64
     rt_free(cell)
 }
+
+/// The switch reports to whichever sanitizer the image carries: `--asan` finds ASan's fibre entry
+/// points, `--tsan` TSan's, and a plain build neither.
+@target(os: "linux")
+test "the fibre hooks find the sanitizer the image carries" {
+    let asan = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__asan_init") != 0u64
+    let tsan = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__tsan_init") != 0u64
+    assert (stack_fiber_fp(FIBER_ASAN_START) != 0u64) == asan
+    assert (stack_fiber_fp(FIBER_ASAN_FINISH) != 0u64) == asan
+    assert (stack_fiber_fp(FIBER_TSAN_SWITCH) != 0u64) == tsan
+    assert (stack_fiber_fp(FIBER_TSAN_CREATE) != 0u64) == tsan
+}
+
+/// A task's TSan fibre lives from its start to its end, and the stack keeps none once finished.
+@target(os: "linux")
+test "a task stack holds a TSan fibre only while its job runs" {
+    if !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return () }
+    let tsan = stack_fiber_fp(FIBER_TSAN_SWITCH) != 0u64
+    let cell = rt_alloc(8u64)
+    with_stack(65536u64, || { rt_store_u64(cell, 0u64, stack_deep_sum(100u64)) }, { ctl =>
+        assert (rt_load_u64(ctl, STK_TSAN_TASK) != 0u64) == tsan
+        assert task_stack_resume(ctl)
+        assert rt_load_u64(ctl, STK_TSAN_TASK) == 0u64
+    })
+    assert rt_load_u64(cell, 0u64) == 5050u64
+    rt_free(cell)
+}

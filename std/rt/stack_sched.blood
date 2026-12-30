@@ -1,0 +1,772 @@
+/// The scheduler behind `std.tasks.StackTasks`: forked jobs run on task stacks ([[task_stack_map]])
+/// spread over carriers, each job staying on the carrier that starts it.
+///
+/// Carriers. The first fork in the process maps the carrier table ([[ROOT_STACK_SCHED]]) and starts
+/// `width - 1` carrier threads ([[stack_sched_width]]). A thread that forks deals its jobs out in
+/// turn to itself and to those carriers. A carrier thread only runs its jobs; any other thread runs
+/// its own jobs whenever it waits, parks or yields. That stack, which never runs on a task stack, is
+/// the thread's root ([[stack_sched_step]]).
+///
+/// Every thread that forks or waits has a scheduler block ([[TLS_STACK_SCHED]]). A task that yields
+/// goes to the back of its thread's ready queue; a task that waits parks, off the queue, and
+/// switches back to the root.
+///
+/// Park and wake. A park waits on a key. A futex park from `std.rt.park_u32` or
+/// `std.rt.park_u32_timeout` ([[stack_sched_park]]) keys on its word and also holds the value it
+/// expects there; a task's join or a scope's exit keys on the task's id or the scope's `live` word,
+/// and only a wake ends it; a descriptor wait ([[stack_sched_fd_wait]]) keys on the task itself, and
+/// the thread's `epoll` ends it. A park first counts itself on its thread's interest count for the
+/// key's bucket, then looks at its condition again. `std.rt.wake_one_u32`, `std.rt.wake_all_u32`
+/// and a job's end ([[stack_sched_wake]]) look at every thread's count for the key's bucket: on
+/// their own thread they ready the parked tasks at once; another thread's they post to its inbox and
+/// wake it. A word another thread changes without a wake is seen when the root looks at every parked
+/// word, at most [[STACK_SCHED_NAP_NS]] apart. A park with a deadline sits on a separate timed list.
+///
+/// With nothing ready, the root sleeps until a post or the nearest deadline: on its nap word, or in
+/// `epoll_wait` while tasks wait on descriptors; at most [[STACK_SCHED_NAP_NS]] while it has parked
+/// tasks.
+///
+/// A finished job's stack goes to its carrier's free list of up to [[STACK_SCHED_FREE_MAX]] stacks,
+/// and the next fork there starts on it from its first frame.
+namespace std.rt;
+
+/// Bytes of the stack each forked job runs on.
+pub const STACK_TASK_BYTES: u64 = 262144u64;
+/// How many finished stacks a thread keeps for later forks; past this a finished stack is unmapped.
+pub const STACK_SCHED_FREE_MAX: u64 = 64u64;
+/// The longest the root sleeps with parked tasks, so a word another thread changes is seen.
+pub const STACK_SCHED_NAP_NS: u64 = 1_000_000u64;
+/// The longest the root sleeps with no parked task.
+priv const STACK_SCHED_IDLE_NS: u64 = 1_000_000_000u64;
+/// The most carriers, the forking thread's own included.
+pub const STACK_SCHED_MAX_WIDTH: u64 = 256u64;
+
+/// The carrier table [[ROOT_STACK_SCHED]] points to: a lock over the participant list and the live
+/// set, the width, whether the carriers were started, how many jobs are queued or running, the live
+/// set of task ids (an open-addressed table), the carriers' scheduler blocks, and every thread's.
+priv const STACK_G_LOCK: u64 = 0u64;
+priv const STACK_G_WIDTH: u64 = 8u64;
+priv const STACK_G_STARTED: u64 = 16u64;
+priv const STACK_G_TASKS: u64 = 24u64;
+priv const STACK_G_PARTS_LEN: u64 = 32u64;
+priv const STACK_G_ALIVE: u64 = 40u64;
+priv const STACK_G_ALIVE_CAP: u64 = 48u64;
+priv const STACK_G_ALIVE_USED: u64 = 56u64;
+priv const STACK_G_ALIVE_LEN: u64 = 64u64;
+priv const STACK_G_CARRIERS: u64 = 128u64;
+priv const STACK_G_PARTS: u64 = 4096u64;
+priv const STACK_G_PARTS_MAX: u64 = 4096u64;
+priv const STACK_G_BYTES: u64 = 36864u64;
+/// A removed entry of the live set.
+priv const ALIVE_TOMB: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+/// Tag bits of a carrier thread's start argument (`pool_thread_entry`); the carrier's index sits
+/// above bit [[STACK_ARG_INDEX_SHIFT]], the table's address below.
+priv const POOL_STACK_ARG_TAG: u64 = 3u64;
+priv const STACK_ARG_INDEX_SHIFT: u64 = 48u64;
+
+/// Words of a thread's scheduler block.
+priv const SCHED_CURRENT: u64 = 0u64;
+priv const SCHED_HEAD: u64 = 8u64;
+priv const SCHED_TAIL: u64 = 16u64;
+priv const SCHED_FREE: u64 = 24u64;
+priv const SCHED_FREE_LEN: u64 = 32u64;
+priv const SCHED_BUCKETS: u64 = 40u64;
+priv const SCHED_PARKED: u64 = 48u64;
+priv const SCHED_TIMED: u64 = 56u64;
+/// `u32` interest counts, one per bucket, that other threads read.
+priv const SCHED_INTEREST: u64 = 64u64;
+/// The next carrier a fork goes to.
+priv const SCHED_TURN: u64 = 72u64;
+/// When the root last looked at every parked word.
+priv const SCHED_SWEPT: u64 = 80u64;
+/// The inbox: its lock (`u32`), the jobs posted (first and last), the keys posted and how many, and
+/// whether more were posted than it holds.
+priv const SCHED_IN_LOCK: u64 = 88u64;
+priv const SCHED_IN_HEAD: u64 = 96u64;
+priv const SCHED_IN_TAIL: u64 = 104u64;
+priv const SCHED_IN_KEYS: u64 = 112u64;
+priv const SCHED_IN_LEN: u64 = 120u64;
+priv const SCHED_IN_ALL: u64 = 128u64;
+/// `u32`: something was posted; the nap word; how the root sleeps ([[SLEEP_FUTEX]],
+/// [[SLEEP_EPOLL]]) or `0` while it does not.
+priv const SCHED_POSTED: u64 = 136u64;
+priv const SCHED_NAP: u64 = 144u64;
+priv const SCHED_SLEEPING: u64 = 152u64;
+/// The thread's `epoll` descriptor plus one (`0` before its first descriptor wait,
+/// [[SCHED_POLL_NONE]] when it has none), its `eventfd` plus one, how many tasks wait on a
+/// descriptor, and turns taken.
+priv const SCHED_EPOLL: u64 = 160u64;
+priv const SCHED_EFD: u64 = 168u64;
+priv const SCHED_FDS: u64 = 176u64;
+priv const SCHED_TURNS: u64 = 184u64;
+priv const SCHED_BYTES: u64 = 192u64;
+/// Keys an inbox holds; past this the thread readies every parked task.
+priv const SCHED_IN_MAX: u64 = 64u64;
+/// [[SCHED_SLEEPING]] of a root asleep on its nap word, and of one asleep in `epoll_wait`.
+priv const SLEEP_FUTEX: u32 = 1u32;
+priv const SLEEP_EPOLL: u32 = 2u32;
+/// [[SCHED_EPOLL]] of a thread whose `epoll` could not be opened.
+priv const SCHED_POLL_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+/// The `epoll` data word of the thread's `eventfd`; a waiting task's is its control block.
+priv const STACK_EFD_KEY: u64 = 1u64;
+/// With tasks waiting on descriptors, the root looks at its `epoll` every this many turns even
+/// while tasks are ready.
+priv const SCHED_POLL_EVERY: u64 = 61u64;
+
+/// Buckets of parked tasks with no deadline, hashed by key.
+priv const SCHED_BUCKET_BITS: u64 = 10u64;
+priv const SCHED_BUCKET_COUNT: u64 = 1024u64;
+
+/// Words a parked task's control block holds: what it waits on, the value it expects there (or
+/// [[PARK_KEYED]]), its deadline (`std.u64.MAX` for none), and the previous task in its bucket.
+priv const STK_PARK_KEY: u64 = 80u64;
+priv const STK_PARK_EXPECT: u64 = 88u64;
+priv const STK_PARK_DEADLINE: u64 = 96u64;
+priv const STK_PREV: u64 = 104u64;
+/// [[STK_PARK_EXPECT]] of a park that only a wake ends.
+priv const PARK_KEYED: u64 = 0x1_0000_0000u64;
+
+priv fn stack_sched_check(ok: bool) requires ok {}
+
+/// `bytes` of fresh zeroed pages. The scheduler's tables come from anonymous mappings rather than
+/// the heap: the carrier table that points at them is itself one, and LeakSanitizer scans neither,
+/// so a heap block reached only from there would read as leaked under `--asan`.
+priv fn stack_zeroed(bytes: u64) -> u64 {
+    let at: u64 = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(0u64, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
+    }
+    stack_sched_check(at != std.rt.MAP_FAILED && at != 0u64)
+    at
+}
+
+/// Returns the `bytes` at `at`, from [[stack_zeroed]].
+priv fn stack_unmap(at: u64, bytes: u64) {
+    let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(at, bytes) }
+}
+
+/// The carrier table, or `0` before the first fork in the process.
+priv fn stack_table() -> u64 { atomic_load_at<u64>(root_at(ROOT_STACK_SCHED), std.sync.Ordering.Acquire) }
+
+/// A fresh scheduler block, listed in the carrier table `g`. Under [[STACK_G_LOCK]].
+priv fn stack_sched_new(g: u64) -> u64 {
+    let fresh = stack_zeroed(SCHED_BYTES)
+    rt_store_u64(fresh, SCHED_BUCKETS, stack_zeroed(SCHED_BUCKET_COUNT * 8u64))
+    rt_store_u64(fresh, SCHED_INTEREST, stack_zeroed(SCHED_BUCKET_COUNT * 4u64))
+    rt_store_u64(fresh, SCHED_IN_KEYS, stack_zeroed(SCHED_IN_MAX * 8u64))
+    rt_store_u64(fresh, SCHED_SWEPT, monotonic_ns())
+    let n = rt_load_u64(g, STACK_G_PARTS_LEN)
+    stack_sched_check(n < STACK_G_PARTS_MAX)
+    atomic_store_at<u64>(g + STACK_G_PARTS + n * 8u64, fresh, std.sync.Ordering.Release)
+    atomic_store_at<u64>(g + STACK_G_PARTS_LEN, n + 1u64, std.sync.Ordering.Release)
+    fresh
+}
+
+/// This thread's scheduler block, made and listed in the carrier table on first use.
+priv fn stack_sched() -> u64 {
+    let s = tls_get(TLS_STACK_SCHED)
+    if s != 0u64 { return s }
+    let g = map_table_once(root_at(ROOT_STACK_SCHED), STACK_G_BYTES)
+    stack_sched_check(g != 0u64)
+    mutex_lock_raw(g + STACK_G_LOCK)
+    let fresh = stack_sched_new(g)
+    mutex_unlock_raw(g + STACK_G_LOCK)
+    tls_set(TLS_STACK_SCHED, fresh)
+    fresh
+}
+
+/// The control block of the task running on this thread, or `0` on the root.
+pub fn stack_sched_current() -> u64 {
+    let s = tls_get(TLS_STACK_SCHED)
+    if s == 0u64 { 0u64 } else { rt_load_u64(s, SCHED_CURRENT) }
+}
+
+/// How many carriers `StackTasks` runs jobs on, the forking thread's own included: `BLOOD_THREADS`
+/// when set, else one per CPU, at most [[STACK_SCHED_MAX_WIDTH]]; `1` off x86-64 Linux.
+pub fn stack_sched_width() -> u64 {
+    let g = stack_table()
+    if g != 0u64 && atomic_load_at<u64>(g + STACK_G_STARTED, std.sync.Ordering.Acquire) != 0u64 { return rt_load_u64(g, STACK_G_WIDTH) }
+    if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return 1u64 }
+    // Latches `BLOOD_THREADS` into `ROOT_POOL_LIMIT` along with the sanitizer flags.
+    let _ = rt_sanitize_flags()
+    let limit = atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), std.sync.Ordering.Acquire)
+    let want = if limit != 0u64 { limit } else { cpu_count() }
+    if want == 0u64 { 1u64 } else if want > STACK_SCHED_MAX_WIDTH { STACK_SCHED_MAX_WIDTH } else { want }
+}
+
+/// Starts the carrier threads, once per process. Each carrier's scheduler block is made here, so a
+/// fork can post to it before its thread runs; a carrier that fails to start leaves its turn to the
+/// forking thread.
+priv fn stack_sched_start(g: u64) {
+    if atomic_load_at<u64>(g + STACK_G_STARTED, std.sync.Ordering.Acquire) != 0u64 { return () }
+    mutex_lock_raw(g + STACK_G_LOCK)
+    if rt_load_u64(g, STACK_G_STARTED) == 0u64 {
+        let width = stack_sched_width()
+        rt_store_u64(g, STACK_G_WIDTH, width)
+        atomic_store_at<u64>(g + STACK_G_STARTED, 1u64, std.sync.Ordering.Release)
+        for i: u64 in 1u64..width {
+            let p = stack_sched_new(g)
+            atomic_store_at<u64>(g + STACK_G_CARRIERS + i * 8u64, p, std.sync.Ordering.Release)
+            if !spawn_worker_raw(g | POOL_STACK_ARG_TAG | (i << STACK_ARG_INDEX_SHIFT), 0u64) {
+                atomic_store_at<u64>(g + STACK_G_CARRIERS + i * 8u64, 0u64, std.sync.Ordering.Release)
+            }
+        }
+    }
+    mutex_unlock_raw(g + STACK_G_LOCK)
+}
+
+/// A carrier thread's body (`pool_thread_entry` with [[POOL_STACK_ARG_TAG]]): takes the scheduler
+/// block [[stack_sched_start]] made for it and runs its jobs for the life of the process.
+pub fn stack_carrier_main(arg: u64) -> u64 {
+    provide { ThreadSys } { ThreadSys.thread_init() }
+    let index = arg >> STACK_ARG_INDEX_SHIFT
+    let g = arg & ((1u64 << STACK_ARG_INDEX_SHIFT) - 1u64)
+    let s = atomic_load_at<u64>(g + STACK_G_CARRIERS + index * 8u64, std.sync.Ordering.Acquire)
+    tls_set(TLS_STACK_SCHED, s)
+    loop {
+        stack_sched_step(s, std.u64.MAX)
+        if false { break 0u64 }
+    }
+}
+
+priv fn stack_sched_push(s: u64, ctl: u64) {
+    rt_store_u64(ctl, STK_NEXT, 0u64)
+    let tail = rt_load_u64(s, SCHED_TAIL)
+    if tail == 0u64 { rt_store_u64(s, SCHED_HEAD, ctl) } else { rt_store_u64(tail, STK_NEXT, ctl) }
+    rt_store_u64(s, SCHED_TAIL, ctl)
+}
+
+priv fn stack_sched_pop(s: u64) -> u64 {
+    let head = rt_load_u64(s, SCHED_HEAD)
+    if head == 0u64 { return 0u64 }
+    let next = rt_load_u64(head, STK_NEXT)
+    rt_store_u64(s, SCHED_HEAD, next)
+    if next == 0u64 { rt_store_u64(s, SCHED_TAIL, 0u64) }
+    head
+}
+
+/// Whether the thread has any task, ready or parked.
+priv fn stack_sched_busy(s: u64) -> bool {
+    rt_load_u64(s, SCHED_HEAD) != 0u64 || rt_load_u64(s, SCHED_PARKED) != 0u64
+}
+
+@overflow(wrap)
+priv fn stack_sched_hash(key: u64) -> u64 { ((key >> 3u64) * 0x9E37_79B9_7F4A_7C15u64) >> (64u64 - SCHED_BUCKET_BITS) }
+
+priv fn stack_sched_bucket(s: u64, key: u64) -> u64 { rt_load_u64(s, SCHED_BUCKETS) + stack_sched_hash(key) * 8u64 }
+
+priv fn stack_sched_interest(s: u64, key: u64) -> u64 { rt_load_u64(s, SCHED_INTEREST) + stack_sched_hash(key) * 4u64 }
+
+/// Counts a park on `key` before its condition is looked at again, so a wake that changes the
+/// condition after that sees the count ([[stack_sched_wake]]).
+priv fn stack_interest_add(s: u64, key: u64) { let _ = atomic_fetch_add_at<u32>(stack_sched_interest(s, key), 1u32, std.sync.Ordering.SeqCst) }
+
+priv fn stack_interest_sub(s: u64, key: u64) { let _ = atomic_fetch_sub_at<u32>(stack_sched_interest(s, key), 1u32, std.sync.Ordering.SeqCst) }
+
+/// Parks the task `ctl`, already counted on `key` ([[stack_interest_add]]), and switches back to
+/// the root; returns once a wake, a changed word or the deadline has readied it and the root
+/// resumed it.
+priv fn stack_sched_block(s: u64, ctl: u64, key: u64, expect: u64, deadline: u64) {
+    rt_store_u64(ctl, STK_PARK_KEY, key)
+    rt_store_u64(ctl, STK_PARK_EXPECT, expect)
+    rt_store_u64(ctl, STK_PARK_DEADLINE, deadline)
+    if deadline == std.u64.MAX {
+        let b = stack_sched_bucket(s, key)
+        let first = rt_load_u64(b, 0u64)
+        rt_store_u64(ctl, STK_PREV, 0u64)
+        rt_store_u64(ctl, STK_NEXT, first)
+        if first != 0u64 { rt_store_u64(first, STK_PREV, ctl) }
+        rt_store_u64(b, 0u64, ctl)
+    } else {
+        rt_store_u64(ctl, STK_NEXT, rt_load_u64(s, SCHED_TIMED))
+        rt_store_u64(s, SCHED_TIMED, ctl)
+    }
+    rt_store_u64(s, SCHED_PARKED, rt_load_u64(s, SCHED_PARKED) + 1u64)
+    task_stack_suspend(ctl)
+}
+
+/// Puts the parked task `ctl`, already off its bucket or the timed list, on the ready queue.
+priv fn stack_sched_ready(s: u64, ctl: u64) {
+    rt_store_u64(s, SCHED_PARKED, rt_load_u64(s, SCHED_PARKED) - 1u64)
+    stack_interest_sub(s, rt_load_u64(ctl, STK_PARK_KEY))
+    stack_sched_push(s, ctl)
+}
+
+/// Takes the untimed parked task `ctl` out of its bucket and onto the ready queue.
+priv fn stack_sched_unbucket(s: u64, ctl: u64) {
+    let prev = rt_load_u64(ctl, STK_PREV)
+    let next = rt_load_u64(ctl, STK_NEXT)
+    if prev == 0u64 { rt_store_u64(stack_sched_bucket(s, rt_load_u64(ctl, STK_PARK_KEY)), 0u64, next) } else { rt_store_u64(prev, STK_NEXT, next) }
+    if next != 0u64 { rt_store_u64(next, STK_PREV, prev) }
+    stack_sched_ready(s, ctl)
+}
+
+/// Whether the parked task `ctl`'s word no longer holds the value it parked on.
+priv fn stack_sched_word_moved(ctl: u64) -> bool {
+    let expect = rt_load_u64(ctl, STK_PARK_EXPECT)
+    expect != PARK_KEYED && atomic_load_at<u32>(rt_load_u64(ctl, STK_PARK_KEY), std.sync.Ordering.Acquire).to_u64() != expect
+}
+
+/// Readies every untimed task parked on `key`.
+priv fn stack_sched_wake_key(s: u64, key: u64) {
+    loop (at: u64 = rt_load_u64(stack_sched_bucket(s, key), 0u64)) {
+        if at == 0u64 { break }
+        let next = rt_load_u64(at, STK_NEXT)
+        if rt_load_u64(at, STK_PARK_KEY) == key { stack_sched_unbucket(s, at) }
+        continue(next)
+    }
+}
+
+/// Readies every timed task whose deadline has passed, whose word moved, or that a wake for
+/// `key` (`0` for none) reaches, and returns the nearest deadline left.
+priv fn stack_sched_sweep_timed(s: u64, now: u64, key: u64) -> u64 {
+    let keep: u64 = 0u64
+    let nearest: u64 = std.u64.MAX
+    loop (at: u64 = rt_load_u64(s, SCHED_TIMED)) {
+        if at == 0u64 { break }
+        let next = rt_load_u64(at, STK_NEXT)
+        let deadline = rt_load_u64(at, STK_PARK_DEADLINE)
+        if deadline <= now || (key != 0u64 && rt_load_u64(at, STK_PARK_KEY) == key) || stack_sched_word_moved(at) {
+            stack_sched_ready(s, at)
+        } else {
+            rt_store_u64(at, STK_NEXT, keep)
+            keep = at
+            if deadline < nearest { nearest = deadline }
+        }
+        continue(next)
+    }
+    rt_store_u64(s, SCHED_TIMED, keep)
+    nearest
+}
+
+/// Readies the tasks of this thread a wake on `key` reaches.
+priv fn stack_sched_wake_local(s: u64, key: u64) {
+    stack_sched_wake_key(s, key)
+    if rt_load_u64(s, SCHED_TIMED) != 0u64 { let _ = stack_sched_sweep_timed(s, 0u64, key) }
+}
+
+/// Readies every untimed task whose word moved (a wake no hook saw), or every one when `all`.
+priv fn stack_sched_sweep_words(s: u64, all: bool) {
+    let buckets = rt_load_u64(s, SCHED_BUCKETS)
+    for b: u64 in 0u64..SCHED_BUCKET_COUNT {
+        loop (at: u64 = rt_load_u64(buckets, b * 8u64)) {
+            if at == 0u64 { break }
+            let next = rt_load_u64(at, STK_NEXT)
+            if all || stack_sched_word_moved(at) { stack_sched_unbucket(s, at) }
+            continue(next)
+        }
+    }
+}
+
+/// Tells the thread of scheduler block `p` that its inbox has something, waking its root if it
+/// sleeps.
+priv fn stack_sched_signal(p: u64) {
+    atomic_store_at<u32>(p + SCHED_POSTED, 1u32, std.sync.Ordering.SeqCst)
+    let _ = atomic_fetch_add_at<u32>(p + SCHED_NAP, 1u32, std.sync.Ordering.SeqCst)
+    let sleeping = atomic_load_at<u32>(p + SCHED_SLEEPING, std.sync.Ordering.SeqCst)
+    if sleeping == SLEEP_FUTEX {
+        wake_all_u32_raw(p + SCHED_NAP)
+    } else if sleeping == SLEEP_EPOLL {
+        let _ = linux_trigger_eventfd((rt_load_u64(p, SCHED_EFD) - 1u64).to_i32())
+    }
+}
+
+/// Posts a wake on `key` to another thread's scheduler block `p`.
+priv fn stack_sched_post_key(p: u64, key: u64) {
+    mutex_lock_raw(p + SCHED_IN_LOCK)
+    let n = rt_load_u64(p, SCHED_IN_LEN)
+    if n < SCHED_IN_MAX {
+        rt_store_u64(rt_load_u64(p, SCHED_IN_KEYS), n * 8u64, key)
+        rt_store_u64(p, SCHED_IN_LEN, n + 1u64)
+    } else {
+        rt_store_u64(p, SCHED_IN_ALL, 1u64)
+    }
+    mutex_unlock_raw(p + SCHED_IN_LOCK)
+    stack_sched_signal(p)
+}
+
+/// Posts the started task `ctl` to another thread's scheduler block `p`, to run there.
+priv fn stack_sched_post_task(p: u64, ctl: u64) {
+    rt_store_u64(ctl, STK_NEXT, 0u64)
+    mutex_lock_raw(p + SCHED_IN_LOCK)
+    let tail = rt_load_u64(p, SCHED_IN_TAIL)
+    if tail == 0u64 { rt_store_u64(p, SCHED_IN_HEAD, ctl) } else { rt_store_u64(tail, STK_NEXT, ctl) }
+    rt_store_u64(p, SCHED_IN_TAIL, ctl)
+    mutex_unlock_raw(p + SCHED_IN_LOCK)
+    stack_sched_signal(p)
+}
+
+/// Takes what other threads posted: readies the tasks their wakes reach and queues their jobs.
+priv fn stack_sched_drain(s: u64) {
+    if atomic_load_at<u32>(s + SCHED_POSTED, std.sync.Ordering.SeqCst) == 0u32 { return () }
+    atomic_store_at<u32>(s + SCHED_POSTED, 0u32, std.sync.Ordering.SeqCst)
+    mutex_lock_raw(s + SCHED_IN_LOCK)
+    let jobs = rt_load_u64(s, SCHED_IN_HEAD)
+    rt_store_u64(s, SCHED_IN_HEAD, 0u64)
+    rt_store_u64(s, SCHED_IN_TAIL, 0u64)
+    let keys = rt_load_u64(s, SCHED_IN_KEYS)
+    for i: u64 in 0u64..rt_load_u64(s, SCHED_IN_LEN) { stack_sched_wake_local(s, rt_load_u64(keys, i * 8u64)) }
+    rt_store_u64(s, SCHED_IN_LEN, 0u64)
+    if rt_load_u64(s, SCHED_IN_ALL) != 0u64 {
+        rt_store_u64(s, SCHED_IN_ALL, 0u64)
+        stack_sched_sweep_words(s, true)
+        let _ = stack_sched_sweep_timed(s, std.u64.MAX, 0u64)
+    }
+    mutex_unlock_raw(s + SCHED_IN_LOCK)
+    loop (at: u64 = jobs) {
+        if at == 0u64 { break }
+        let next = rt_load_u64(at, STK_NEXT)
+        stack_sched_push(s, at)
+        continue(next)
+    }
+}
+
+@overflow(wrap)
+priv fn stack_alive_slot(id: u64, cap: u64) -> u64 { ((id * 0x9E37_79B9_7F4A_7C15u64) >> 20u64) & (cap - 1u64) }
+
+/// Puts `id` in the live set at `tbl` (`cap` slots), which has room. Returns whether it took an
+/// empty slot rather than a removed one.
+priv fn stack_alive_put(tbl: u64, cap: u64, id: u64) -> bool {
+    loop (i: u64 = stack_alive_slot(id, cap)) {
+        let have = rt_load_u64(tbl, i * 8u64)
+        if have == 0u64 || have == ALIVE_TOMB {
+            rt_store_u64(tbl, i * 8u64, id)
+            break have == 0u64
+        }
+        continue((i + 1u64) & (cap - 1u64))
+    }
+}
+
+/// Adds the task `id` to the live set, growing it at half full. Under [[STACK_G_LOCK]].
+priv fn stack_alive_insert(g: u64, id: u64) {
+    let cap = rt_load_u64(g, STACK_G_ALIVE_CAP)
+    if (rt_load_u64(g, STACK_G_ALIVE_USED) + 1u64) * 2u64 > cap {
+        let len = rt_load_u64(g, STACK_G_ALIVE_LEN)
+        let grown = if cap < 64u64 { 64u64 } else if (len + 1u64) * 4u64 > cap { cap * 2u64 } else { cap }
+        let old = rt_load_u64(g, STACK_G_ALIVE)
+        let tbl = stack_zeroed(grown * 8u64)
+        for i: u64 in 0u64..cap {
+            let have = rt_load_u64(old, i * 8u64)
+            if have != 0u64 && have != ALIVE_TOMB { let _ = stack_alive_put(tbl, grown, have) }
+        }
+        if old != 0u64 { stack_unmap(old, cap * 8u64) }
+        rt_store_u64(g, STACK_G_ALIVE, tbl)
+        rt_store_u64(g, STACK_G_ALIVE_CAP, grown)
+        rt_store_u64(g, STACK_G_ALIVE_USED, len)
+    }
+    if stack_alive_put(rt_load_u64(g, STACK_G_ALIVE), rt_load_u64(g, STACK_G_ALIVE_CAP), id) { rt_store_u64(g, STACK_G_ALIVE_USED, rt_load_u64(g, STACK_G_ALIVE_USED) + 1u64) }
+    rt_store_u64(g, STACK_G_ALIVE_LEN, rt_load_u64(g, STACK_G_ALIVE_LEN) + 1u64)
+}
+
+/// The slot of `id` in the live set, or its capacity when it is not there. Under [[STACK_G_LOCK]].
+priv fn stack_alive_find(g: u64, id: u64) -> u64 {
+    let cap = rt_load_u64(g, STACK_G_ALIVE_CAP)
+    if cap == 0u64 { return 0u64 }
+    let tbl = rt_load_u64(g, STACK_G_ALIVE)
+    loop (i: u64 = stack_alive_slot(id, cap)) {
+        let have = rt_load_u64(tbl, i * 8u64)
+        if have == id { break i }
+        if have == 0u64 { break cap }
+        continue((i + 1u64) & (cap - 1u64))
+    }
+}
+
+/// Queues `code(env)` (a closure's parts; the `pay`-byte packet at `env` is copied) to run on a
+/// task stack, counted on the scope word `live` until it ends, and returns the task's id, or `0`
+/// when no stack could be had (the caller then runs the job itself). The caller has already
+/// counted the job on `live`. Forks from one thread go to its carriers in turn.
+pub fn stack_sched_spawn(live: u64, code: u64, env: u64, pay: u64) -> u64 {
+    if pay > TASK_STACK_MAX_PACKET { return 0u64 }
+    let s = stack_sched()
+    let g = stack_table()
+    stack_sched_start(g)
+    let free = rt_load_u64(s, SCHED_FREE)
+    let ctl = if free != 0u64 {
+        rt_store_u64(s, SCHED_FREE, rt_load_u64(free, STK_NEXT))
+        rt_store_u64(s, SCHED_FREE_LEN, rt_load_u64(s, SCHED_FREE_LEN) - 1u64)
+        free
+    } else {
+        task_stack_map(STACK_TASK_BYTES)
+    }
+    if ctl == 0u64 { return 0u64 }
+    task_stack_start(ctl, code, env, pay)
+    let id = alloc_unique_id()
+    rt_store_u64(ctl, STK_ID, id)
+    rt_store_u64(ctl, STK_LIVE, live)
+    let _ = atomic_fetch_add_at<u64>(g + STACK_G_TASKS, 1u64, std.sync.Ordering.SeqCst)
+    mutex_lock_raw(g + STACK_G_LOCK)
+    stack_alive_insert(g, id)
+    mutex_unlock_raw(g + STACK_G_LOCK)
+    let width = rt_load_u64(g, STACK_G_WIDTH)
+    let turn = rt_load_u64(s, SCHED_TURN)
+    rt_store_u64(s, SCHED_TURN, turn + 1u64)
+    let index = if width <= 1u64 { 0u64 } else { turn % width }
+    let target = if index == 0u64 { 0u64 } else { atomic_load_at<u64>(g + STACK_G_CARRIERS + index * 8u64, std.sync.Ordering.Acquire) }
+    if target == 0u64 || target == s { stack_sched_push(s, ctl) } else { stack_sched_post_task(target, ctl) }
+    id
+}
+
+/// Whether the task `id` has not finished.
+pub fn stack_sched_alive(id: u64) -> bool {
+    let g = stack_table()
+    if g == 0u64 { return false }
+    mutex_lock_raw(g + STACK_G_LOCK)
+    let live = stack_alive_find(g, id) != rt_load_u64(g, STACK_G_ALIVE_CAP)
+    mutex_unlock_raw(g + STACK_G_LOCK)
+    live
+}
+
+/// On the root: resumes the task at the head of the queue until it parks, yields or ends, and
+/// returns whether there was one. A job's end recycles its stack, takes it off its scope's `live`
+/// word and the live set, and wakes that word and its id.
+priv fn stack_sched_run_one(s: u64) -> bool {
+    let ctl = stack_sched_pop(s)
+    if ctl == 0u64 { return false }
+    rt_store_u64(s, SCHED_CURRENT, ctl)
+    let finished = task_stack_resume(ctl)
+    rt_store_u64(s, SCHED_CURRENT, 0u64)
+    if finished {
+        let live = rt_load_u64(ctl, STK_LIVE)
+        let id = rt_load_u64(ctl, STK_ID)
+        rt_store_u64(ctl, STK_ID, 0u64)
+        let kept = rt_load_u64(s, SCHED_FREE_LEN)
+        if kept < STACK_SCHED_FREE_MAX {
+            rt_store_u64(ctl, STK_NEXT, rt_load_u64(s, SCHED_FREE))
+            rt_store_u64(s, SCHED_FREE, ctl)
+            rt_store_u64(s, SCHED_FREE_LEN, kept + 1u64)
+        } else {
+            task_stack_free(ctl)
+        }
+        if live != 0u64 {
+            let _ = atomic_fetch_sub_at<u64>(live, 1u64, std.sync.Ordering.Release)
+            stack_sched_wake_all(live)
+        }
+        let g = stack_table()
+        mutex_lock_raw(g + STACK_G_LOCK)
+        let at = stack_alive_find(g, id)
+        if at != rt_load_u64(g, STACK_G_ALIVE_CAP) {
+            rt_store_u64(rt_load_u64(g, STACK_G_ALIVE), at * 8u64, ALIVE_TOMB)
+            rt_store_u64(g, STACK_G_ALIVE_LEN, rt_load_u64(g, STACK_G_ALIVE_LEN) - 1u64)
+        }
+        mutex_unlock_raw(g + STACK_G_LOCK)
+        let _ = atomic_fetch_sub_at<u64>(g + STACK_G_TASKS, 1u64, std.sync.Ordering.SeqCst)
+        stack_sched_wake_all(id)
+    }
+    true
+}
+
+/// One turn of the root: takes its inbox, readies the timed tasks that are due, then runs one
+/// ready task. With none ready, it looks for words other threads moved (at most every
+/// [[STACK_SCHED_NAP_NS]]), and with still none, sleeps until a post or the nearest of the timed
+/// deadlines and `deadline`: at most [[STACK_SCHED_NAP_NS]] with parked tasks, else
+/// [[STACK_SCHED_IDLE_NS]]. With tasks waiting on descriptors it sleeps in `epoll_wait`, and also
+/// looks at the `epoll` every [[SCHED_POLL_EVERY]] turns and whenever no task is ready.
+priv fn stack_sched_step(s: u64, deadline: u64) {
+    stack_sched_drain(s)
+    let fds = rt_load_u64(s, SCHED_FDS) != 0u64
+    if fds {
+        let turns = rt_load_u64(s, SCHED_TURNS) + 1u64
+        rt_store_u64(s, SCHED_TURNS, turns)
+        if turns % SCHED_POLL_EVERY == 0u64 || rt_load_u64(s, SCHED_HEAD) == 0u64 { stack_sched_poll(s, 0i32) }
+    }
+    // The clock is read only when a timed park needs it or the queue runs dry: on some hosts
+    // (a `kvm-clock` guest) every read is a system call.
+    if rt_load_u64(s, SCHED_TIMED) != 0u64 { let _ = stack_sched_sweep_timed(s, monotonic_ns(), 0u64) }
+    if stack_sched_run_one(s) { return () }
+    let now = monotonic_ns()
+    let nearest = if rt_load_u64(s, SCHED_TIMED) == 0u64 { std.u64.MAX } else { stack_sched_sweep_timed(s, now, 0u64) }
+    if rt_load_u64(s, SCHED_HEAD) != 0u64 { return () }
+    let parked = rt_load_u64(s, SCHED_PARKED) != 0u64
+    if parked && now - rt_load_u64(s, SCHED_SWEPT) >= STACK_SCHED_NAP_NS {
+        rt_store_u64(s, SCHED_SWEPT, now)
+        stack_sched_sweep_words(s, false)
+        if stack_sched_run_one(s) { return () }
+    }
+    let until = if deadline < nearest { deadline } else { nearest }
+    let left = if until <= now { 0u64 } else { until - now }
+    let most = if parked { STACK_SCHED_NAP_NS } else { STACK_SCHED_IDLE_NS }
+    let nap = if left < most { left } else { most }
+    if nap == 0u64 { return () }
+    atomic_store_at<u32>(s + SCHED_SLEEPING, if fds { SLEEP_EPOLL } else { SLEEP_FUTEX }, std.sync.Ordering.SeqCst)
+    let seq = atomic_load_at<u32>(s + SCHED_NAP, std.sync.Ordering.SeqCst)
+    if atomic_load_at<u32>(s + SCHED_POSTED, std.sync.Ordering.SeqCst) == 0u32 {
+        if fds { stack_sched_poll(s, ((nap + 999_999u64) / 1_000_000u64).to_i32()) } else { let _ = native_wait_once(s + SCHED_NAP, seq, nap) }
+    }
+    atomic_store_at<u32>(s + SCHED_SLEEPING, 0u32, std.sync.Ordering.SeqCst)
+}
+
+/// The futex park of `std.rt.park_u32` and `std.rt.park_u32_timeout` on a thread that has tasks:
+/// returns `false` when it does not apply (no task on this thread), so the caller parks the thread
+/// itself. A task parks until a wake on `addr`, `addr` no longer holding `expected`, or the
+/// monotonic `deadline` (`std.u64.MAX` for none). The root takes one turn ([[stack_sched_step]]).
+/// Either way the return may be early, as a futex wake may be, and the caller looks again.
+/// Under the BIR VM it returns `false` at once: the test runner treats it as a VM-safe boundary.
+pub fn stack_sched_park(addr: u64, expected: u32, deadline: u64) -> bool {
+    if std.perf.steps() != 0 { return false }
+    let s = tls_get(TLS_STACK_SCHED)
+    if s == 0u64 { return false }
+    let cur = rt_load_u64(s, SCHED_CURRENT)
+    if cur == 0u64 && !stack_sched_busy(s) { return false }
+    stack_interest_add(s, addr)
+    if atomic_load_at<u32>(addr, std.sync.Ordering.SeqCst) != expected {
+        stack_interest_sub(s, addr)
+        return true
+    }
+    if cur != 0u64 {
+        stack_sched_block(s, cur, addr, expected.to_u64(), deadline)
+    } else {
+        stack_sched_step(s, deadline)
+        stack_interest_sub(s, addr)
+    }
+    true
+}
+
+/// Readies every task parked on `key` on any thread: this thread's at once, another's through its
+/// inbox. Only threads whose interest count for the key's bucket is non-zero are told.
+priv fn stack_sched_wake_all(key: u64) {
+    let g = stack_table()
+    if g == 0u64 { return () }
+    std.sync.fence(std.sync.Ordering.SeqCst)
+    let me = tls_get(TLS_STACK_SCHED)
+    let n = atomic_load_at<u64>(g + STACK_G_PARTS_LEN, std.sync.Ordering.Acquire)
+    for i: u64 in 0u64..n {
+        let p = atomic_load_at<u64>(g + STACK_G_PARTS + i * 8u64, std.sync.Ordering.Acquire)
+        if p != 0u64 && atomic_load_at<u32>(stack_sched_interest(p, key), std.sync.Ordering.SeqCst) != 0u32 {
+            if p == me { stack_sched_wake_local(p, key) } else { stack_sched_post_key(p, key) }
+        }
+    }
+}
+
+/// Readies the tasks parked on the word at `addr`, on every thread, and answers whether the caller
+/// still owes threads that park in the kernel a futex wake: always in a process that has never
+/// forked a task, else only while [[kernel_parked]] holds. The fence before that read orders the
+/// caller's change to the word before it.
+/// A no-op that answers `true` under the BIR VM (a VM-safe boundary, like [[stack_sched_park]]).
+pub fn stack_sched_wake(addr: u64) -> bool {
+    if std.perf.steps() != 0 { return true }
+    if stack_table() == 0u64 { return true }
+    stack_sched_wake_all(addr)
+    kernel_parked()
+}
+
+/// Gives the other ready tasks on this thread a turn: a task goes to the back of the queue, the
+/// root takes one turn.
+pub fn stack_sched_yield() {
+    let s = tls_get(TLS_STACK_SCHED)
+    if s == 0u64 { return () }
+    let cur = rt_load_u64(s, SCHED_CURRENT)
+    if cur != 0u64 {
+        stack_sched_push(s, cur)
+        task_stack_suspend(cur)
+    } else if stack_sched_busy(s) {
+        stack_sched_step(s, std.u64.MAX)
+    }
+}
+
+/// Returns once `done()` holds. In between, a task parks on `key`, so only a wake on `key` (a
+/// job's end wakes its id and its scope's `live` word) looks again; the root takes turns. On the
+/// root with no task left anywhere, `done()` can never come to hold, and this traps.
+pub fn stack_sched_wait(key: u64, done: || -> bool) {
+    loop {
+        let s = stack_sched()
+        let tasks = atomic_load_at<u64>(stack_table() + STACK_G_TASKS, std.sync.Ordering.SeqCst)
+        stack_interest_add(s, key)
+        if done() {
+            stack_interest_sub(s, key)
+            break
+        }
+        let cur = rt_load_u64(s, SCHED_CURRENT)
+        if cur != 0u64 {
+            stack_sched_block(s, cur, key, PARK_KEYED, std.u64.MAX)
+        } else {
+            stack_sched_check(stack_sched_busy(s) || tasks != 0u64)
+            stack_sched_step(s, std.u64.MAX)
+            stack_interest_sub(s, key)
+        }
+    }
+}
+
+/// Bit that sets a task's lock-owner id apart from an OS thread id.
+pub const STACK_TASK_TAG: u64 = 0x8000_0000_0000_0000u64;
+
+/// The lock-owner id of the task running on this thread (its id with [[STACK_TASK_TAG]]), or `0`
+/// on the root, a thread with no tasks, or the BIR VM (a VM-safe boundary).
+pub fn stack_sched_task_tag() -> u64 {
+    if std.perf.steps() != 0 { return 0u64 }
+    let cur = stack_sched_current()
+    if cur == 0u64 { 0u64 } else { STACK_TASK_TAG | rt_load_u64(cur, STK_ID) }
+}
+
+/// This thread's `epoll` descriptor, opened with its `eventfd` (which [[stack_sched_signal]] writes
+/// to wake a root asleep in `epoll_wait`) on first use; `-1` when either cannot be had.
+priv fn stack_sched_epoll(s: u64) -> i32 {
+    let have = rt_load_u64(s, SCHED_EPOLL)
+    if have == SCHED_POLL_NONE { return -1i32 }
+    if have != 0u64 { return (have - 1u64).to_i32() }
+    let ep: i32 = provide { std.os.EpollSys } { try { std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)? } catch { std.os.Errno { .. } => -1i32 } }
+    let efd: i32 = if ep < 0i32 { -1i32 } else { provide { std.os.EpollSys } { try { std.os.EpollSys.eventfd(0u32, std.os.EFD_NONBLOCK_CLOEXEC)? } catch { std.os.Errno { .. } => -1i32 } } }
+    let added = efd >= 0i32 && provide { std.os.EpollSys } { std.os.ep_ctl(ep, std.os.EPOLL_CTL_ADD, efd, std.os.ep_entry_for(std.os.host_cpu(), std.os.EPOLLIN, STACK_EFD_KEY)) } == 0i32
+    if !added {
+        provide { std.os.Libc } {
+            if efd >= 0i32 { std.os.close_quiet(move std.os.from_raw(efd)) }
+            if ep >= 0i32 { std.os.close_quiet(move std.os.from_raw(ep)) }
+        }
+        rt_store_u64(s, SCHED_EPOLL, SCHED_POLL_NONE)
+        return -1i32
+    }
+    rt_store_u64(s, SCHED_EFD, efd.to_u64() + 1u64)
+    rt_store_u64(s, SCHED_EPOLL, ep.to_u64() + 1u64)
+    ep
+}
+
+/// Waits in `epoll_wait` up to `timeout_ms` and readies the tasks whose descriptors are ready.
+priv fn stack_sched_poll(s: u64, timeout_ms: i32) {
+    let ep = (rt_load_u64(s, SCHED_EPOLL) - 1u64).to_i32()
+    let evs: std.os.EpollEvents = std.os.EpollEvents { words: [0u32; 256] }
+    let n: i32 = provide { std.os.EpollSys } { try { std.os.EpollSys.epoll_wait(ep, mut evs, 64i32, timeout_ms)? } catch { std.os.Errno { .. } => 0i32 } }
+    if n <= 0i32 { return () }
+    let layout = std.os.epoll_layout(std.os.host_cpu())
+    for i: u64 in 0u64..n.to_u64() {
+        let key = std.os.ep_event_data(evs, layout, i)
+        if key == STACK_EFD_KEY {
+            let buf = std.os.EventFdBuf { value: 0u64 }
+            let _ = provide { std.os.EpollSys } { try { std.os.EpollSys.eventfd_read((rt_load_u64(s, SCHED_EFD) - 1u64).to_i32(), mut buf, 8u64)? } catch { std.os.Errno { .. } => 0i64 } }
+        } else {
+            stack_sched_wake_local(s, key)
+        }
+    }
+}
+
+/// What [[stack_sched_fd_wait]] found: it does not apply (not on a task stack), the descriptor
+/// may be ready, or the deadline passed.
+pub const STACK_FD_NOT_TASK: u8 = 0u8;
+pub const STACK_FD_READY: u8 = 1u8;
+pub const STACK_FD_TIMEOUT: u8 = 2u8;
+
+/// On a task stack, parks the task until descriptor `fd` is ready for `events` (`std.os.POLLIN`,
+/// `std.os.POLLOUT`, or both) or the monotonic `deadline` passes, through this thread's `epoll`; any
+/// other stack gets [[STACK_FD_NOT_TASK]] and waits as it would. A descriptor another task of the
+/// thread already waits on, or one `epoll` refuses, is looked at again after at most
+/// [[STACK_SCHED_NAP_NS]]. [[STACK_FD_READY]] may be early, as `poll(2)` may be: the caller tries
+/// again. A no-op under the BIR VM (a VM-safe boundary, like [[stack_sched_park]]).
+pub fn stack_sched_fd_wait(fd: i32, events: i16, deadline: u64) -> u8 {
+    if std.perf.steps() != 0 { return STACK_FD_NOT_TASK }
+    let s = tls_get(TLS_STACK_SCHED)
+    if s == 0u64 { return STACK_FD_NOT_TASK }
+    let cur = rt_load_u64(s, SCHED_CURRENT)
+    if cur == 0u64 { return STACK_FD_NOT_TASK }
+    let ep = stack_sched_epoll(s)
+    let read = if (events & std.os.POLLIN) != 0i16 { std.os.EPOLLIN | std.os.EPOLLRDHUP } else { 0u32 }
+    let write = if (events & std.os.POLLOUT) != 0i16 { std.os.EPOLLOUT } else { 0u32 }
+    let added = ep >= 0i32 && provide { std.os.EpollSys } { std.os.ep_ctl(ep, std.os.EPOLL_CTL_ADD, fd, std.os.ep_entry_for(std.os.host_cpu(), read | write | std.os.EPOLLONESHOT, cur)) } == 0i32
+    stack_interest_add(s, cur)
+    if added {
+        rt_store_u64(s, SCHED_FDS, rt_load_u64(s, SCHED_FDS) + 1u64)
+        stack_sched_block(s, cur, cur, PARK_KEYED, deadline)
+        rt_store_u64(s, SCHED_FDS, rt_load_u64(s, SCHED_FDS) - 1u64)
+        let _ = provide { std.os.EpollSys } { std.os.ep_ctl(ep, std.os.EPOLL_CTL_DEL, fd, std.os.ep_entry_for(std.os.host_cpu(), 0u32, 0u64)) }
+    } else {
+        let soon = monotonic_ns() + STACK_SCHED_NAP_NS
+        stack_sched_block(s, cur, cur, PARK_KEYED, if soon < deadline { soon } else { deadline })
+    }
+    if monotonic_ns() >= deadline { STACK_FD_TIMEOUT } else { STACK_FD_READY }
+}

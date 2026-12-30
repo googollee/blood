@@ -220,6 +220,15 @@ priv const ROOT_RUN_SIG_PENDING: u64 = 232
 /// [[ROOT_RUN_SIG_PENDING]], written once before [[ROOT_LIBLLVM_TARGETS]] bit 30 is set,
 /// `compiler/emit/libllvm.blood`).
 pub const ROOT_LIBLLVM_STATE_LO: u64 = 236u64;
+/// The `StackTasks` carrier table (`std/rt/stack_sched.blood`), mapped by the first fork in the
+/// process; `0` before.
+pub const ROOT_STACK_SCHED: u64 = 240u64;
+/// The sanitizer fibre-hook table a task stack switch calls through (`std/rt/stack.blood`),
+/// mapped by the first switch in the process; `0` before.
+pub const ROOT_STACK_FIBER_HOOKS: u64 = 248u64;
+/// Threads in a counted kernel futex wait (`std/rt/futex.blood`, [[kernel_park]]), so a hooked
+/// wake can skip the system call when none is.
+pub const ROOT_KERNEL_PARKED: u64 = 288u64;
 /// Line 4: `std.hot`'s generational handle table and its `dladdr` probe (`std/hot.blood`). Its
 /// unused high `u32` (`+4`) holds [[ROOT_LINUX_PIDFD_STATE]] so `RtRoot` stays 1024 B.
 pub const ROOT_HOT_TBL_STATE: u64 = 256u64;
@@ -379,7 +388,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// Per-thread opt-in lockdep state pointer (word 30; `std/rt/lockdep.blood`): `0` unsettled,
 /// `1` (`LOCKDEP_TLS_OFF`) disabled, else pointer to a 4 KiB `LockdepThreadState` whose word 0
 /// is `unwind_epoch` and word 1 is `unwind_min_depth` (updated by `@__blood_mutex_unwind`).
-/// Reserved slots in the 512-byte `RtTls` (words 31..46; words 47..63 are free):
+/// Reserved slots in the 512-byte `RtTls` (words 31..47; words 48..63 are free):
 /// - word 31 (`248u64`): `TLS_TEMP_SIGBLOCK`
 /// - word 32 (`256u64`): [[TLS_DET_SCHED]]
 /// - word 33 (`264u64`): `TLS_HELD_HOT_LEASE`
@@ -396,6 +405,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// - word 44 (`352`): [[TLS_STEPS_RESERVE]]
 /// - word 45 (`360`): [[TLS_CONTRACT_STEPS]]
 /// - word 46 (`368`): `TLS_NET_WAKE`
+/// - word 47 (`376`): [[TLS_STACK_SCHED]]
 ///
 /// A new word also takes its row in `compiler.TASK_CTX_RT_WORDS`, which says whether it moves with a
 /// `StackTasks` task or stays with the thread.
@@ -462,6 +472,9 @@ pub const TLS_CONTRACT_STEPS: u64 = 360
 /// (on POSIX, covering `main` return and exiting C-started threads via the thread-exit hook) in
 /// [[buf_flush]]; unmanaged Windows threads skip caching so `closesocket` never runs in `FlsAlloc`.
 priv const TLS_NET_WAKE: u64 = 368
+/// This thread's `StackTasks` scheduler (`std/rt/stack_sched.blood`), `0` until its first fork
+/// (word 47). It belongs to the thread: every task on the thread shares one scheduler.
+pub const TLS_STACK_SCHED: u64 = 376u64;
 /// Bit of [[TLS_JOB_ID]] marking a job forked inline (bit 63), never part of an id.
 pub const JOB_INLINE_BIT: u64 = 0x8000_0000_0000_0000u64;
 /// The id bits of [[TLS_JOB_ID]] (bits 0..62), and so the largest job id.

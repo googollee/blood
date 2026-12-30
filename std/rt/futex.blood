@@ -434,6 +434,15 @@ priv fn park_u32_timeout_since(addr: u64, expected: u32, timeout_ns: u64, min_la
     loop (fallback: bool = false, backoff_ns: u64 = WAIT_FALLBACK_INIT_NS, budget: WaitBudget = start) {
         if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { break }
         if budget.rem == 0u64 { break }
+        // On a thread with `StackTasks` tasks, the other tasks run until a wake, a changed word
+        // or the deadline; the budget is charged for that time like a native wait.
+        if tls_get(TLS_STACK_SCHED) != 0u64 {
+            let before: u64 = std.rt.monotonic_ns();
+            let deadline: u64 = if budget.rem > std.u64.MAX - before { std.u64.MAX } else { before + budget.rem };
+            if stack_sched_park(addr, expected, deadline) {
+                continue(fallback, backoff_ns, wait_budget_charge(budget, std.rt.monotonic_ns(), 1000u64))
+            }
+        }
         if fallback {
             let (sleep_ns, next_backoff): (u64, u64) = wait_fallback_step(budget.rem, backoff_ns);
             fallback_sleep_ns(sleep_ns);
@@ -441,7 +450,9 @@ priv fn park_u32_timeout_since(addr: u64, expected: u32, timeout_ns: u64, min_la
         }
         let chunk_ns: u64 = native_wait_chunk_ns(std.os.target_os(), budget.rem);
         let clamped: bool = chunk_ns < budget.rem;
+        kernel_park_count(1u64);
         let outcome: WaitOutcome = native_wait_once(addr, expected, chunk_ns);
+        kernel_park_count(std.u64.MAX);
         if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { break }
         let after: WaitBudget = wait_budget_charge(budget, std.rt.monotonic_ns(), wait_outcome_slept_ns(outcome, chunk_ns));
         match wait_action_after(outcome, clamped, after.rem, backoff_ns) {
@@ -482,3 +493,27 @@ pub fn park_u32_timeout_raw(addr: u64, expected: u32, timeout_ns: u64) {
 pub fn park_u32_timeout(addr: u64, expected: u32, timeout_ns: u64, min_last_now: u64 = 0u64) {
     park_u32_timeout_since(addr, expected, timeout_ns, min_last_now)
 }
+
+/// How many threads may be asleep in a kernel futex wait that a hooked wake must reach
+/// ([[kernel_park]], [[kernel_parked]]). A `StackTasks` carrier's own nap is not counted: only
+/// [[stack_sched_signal]] ends it, through the raw wake.
+priv fn kernel_parked_at() -> u64 { root_at(ROOT_KERNEL_PARKED) }
+
+/// `park_u32_raw`: counts the thread in [[kernel_parked_at]] across its kernel wait. The count goes
+/// up before the kernel compares the word, so a waker that changed the word and then reads a zero
+/// count knows the wait will see the change ([[kernel_parked]]).
+pub fn kernel_park(addr: u64, expected: u32) {
+    kernel_park_count(1u64)
+    park_u32_kernel(addr, expected)
+    kernel_park_count(std.u64.MAX)
+}
+
+/// Adds `delta` to [[kernel_parked_at]]; an atomic add wraps, so `u64::MAX` takes one off. Not
+/// under the BIR VM, which parks no thread in the kernel.
+priv fn kernel_park_count(delta: u64) {
+    if std.perf.steps() == 0 { let _ = atomic_fetch_add_at<u64>(kernel_parked_at(), delta, std.sync.Ordering.SeqCst) }
+}
+
+/// Whether a thread may be in a counted kernel wait. The caller has changed the word it wakes and
+/// fenced (`SeqCst`) since.
+pub fn kernel_parked() -> bool { atomic_load_at<u64>(kernel_parked_at(), std.sync.Ordering.SeqCst) != 0u64 }

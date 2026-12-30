@@ -103,7 +103,7 @@ pub const TASK_CTX_RT_WORDS: [TaskCtxWord; 64] = [
     TaskCtxWord { off: std.rt.TLS_CONTRACT_STEPS, owner: TaskCtxOwner.Task },
     // `TLS_NET_WAKE`: the thread's cached wake socket.
     TaskCtxWord { off: 368, owner: TaskCtxOwner.Thread },
-    TaskCtxWord { off: 376, owner: TaskCtxOwner.Free },
+    TaskCtxWord { off: std.rt.TLS_STACK_SCHED, owner: TaskCtxOwner.Thread },
     TaskCtxWord { off: 384, owner: TaskCtxOwner.Free },
     TaskCtxWord { off: 392, owner: TaskCtxOwner.Free },
     TaskCtxWord { off: 400, owner: TaskCtxOwner.Free },

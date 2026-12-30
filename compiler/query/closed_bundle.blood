@@ -174,7 +174,7 @@ priv struct RtProcessBoundary {
     priv tier: RtBoundaryTier = .Inherit
 }
 
-priv const RT_PROCESS_BOUNDARIES: [RtProcessBoundary; 14] = [
+priv const RT_PROCESS_BOUNDARIES: [RtProcessBoundary; 17] = [
     RtProcessBoundary { label: "rt_alloc", vm_safe: true },
     RtProcessBoundary { label: "rt_free", vm_safe: true },
     RtProcessBoundary { label: "pool_block_hint", vm_safe: true },
@@ -189,13 +189,16 @@ priv const RT_PROCESS_BOUNDARIES: [RtProcessBoundary; 14] = [
     RtProcessBoundary { label: "ScratchU64.wipe", vm_safe: true, tier: .RunDependent },
     RtProcessBoundary { label: "ScratchU32.new", vm_safe: true, tier: .RunDependent },
     RtProcessBoundary { label: "ScratchU32.wipe", vm_safe: true, tier: .RunDependent },
+    RtProcessBoundary { label: "stack_sched_park", vm_safe: true },
+    RtProcessBoundary { label: "stack_sched_wake", vm_safe: true },
+    RtProcessBoundary { label: "stack_sched_task_tag", vm_safe: true },
 ]
 
 priv fn rt_process_boundary_sym(label: str) -> compiler.SymbolHash {
     compiler.symbol_hash(compiler.public_symbol("std.rt.${label}"))
 }
 
-priv const RT_PROCESS_BOUNDARY_SYMS: [compiler.SymbolHash; 14] = [
+priv const RT_PROCESS_BOUNDARY_SYMS: [compiler.SymbolHash; 17] = [
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[0].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[1].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[2].label),
@@ -210,6 +213,9 @@ priv const RT_PROCESS_BOUNDARY_SYMS: [compiler.SymbolHash; 14] = [
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[11].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[12].label),
     rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[13].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[14].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[15].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[16].label),
 ]
 
 /// Trusted `std.rt` runtime boundaries listed in `RT_PROCESS_BOUNDARIES` whose
@@ -360,8 +366,9 @@ pub fn vm_case_flags(root: blood.Hash, nodes: Map<blood.Hash, FiberNode>, runtim
             // and never map `ROOT_POOL_PAGE`). `ScratchU{64,32}.{new,wipe}` guard their native
             // Linux `mmap`/`munmap` and header-disarm paths behind `std.perf.steps() == 0`, so
             // under the BIR VM they only run `std.buf.filled`, `volatile_zero_slice`, and ordinary
-            // buffer drop. `str_with_capacity` and `str_reserve` stay
-            // conservatively `vm_safe: false` in `RT_PROCESS_BOUNDARIES` (this symbol-only walk has
+            // buffer drop. `stack_sched_{park,wake,task_tag}` (the `StackTasks` hooks in
+            // `std.rt.park_u32` and the wakes) return at once under the BIR VM.
+            // `str_with_capacity` and `str_reserve` stay conservatively `vm_safe: false` in `RT_PROCESS_BOUNDARIES` (this symbol-only walk has
             // no ABI proof; `linked_vm_flags_many` adds `UNIT_FLAG_VM_STRING_ALLOC` units to `runtime`).
             // Fiber-only boundaries still stop traversal for `fiber_case` parity but clear `vm_safe`
             // when reached.
