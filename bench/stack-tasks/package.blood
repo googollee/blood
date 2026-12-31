@@ -1,0 +1,7 @@
+Package {
+    name: "stack-tasks-bench"
+    src: "."
+    entry: "bench.stack_tasks.main"
+    deps: []
+    caps: [.Scheduler]
+}

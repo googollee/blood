@@ -9,7 +9,8 @@
 /// is `Indirect`; a C call is `Foreign`. The jobs are the closures reaching the `job` parameter of
 /// [[STACK_FORK_FN]], whose own call of `job` (running it inline when no stack can be had) is not
 /// an edge: a fork job runs on a stack of its own. Nor is [[STACK_CARRIER_FN]]'s call of `work`:
-/// on a task stack it runs on the carrier's stack.
+/// on a task stack it runs on the carrier's stack. Nor is [[STACK_FIBER_FN]]'s call of `job`, which
+/// only the VM reaches.
 namespace blood.link;
 
 /// The fork boundary: `std.rt.stack_sched_fork(live, job)`.
@@ -20,6 +21,11 @@ priv const STACK_FORK_JOB_PARAM: u64 = 1u64
 pub const STACK_CARRIER_FN: str = "std.rt.stack_on_carrier"
 /// The index of [[STACK_CARRIER_FN]]'s `work` parameter.
 priv const STACK_CARRIER_WORK_PARAM: u64 = 0u64
+/// The VM boundary: `std.tasks.fiber_spawn(job)`, the VM's fibre spawn. Native code reaches it only
+/// behind `std.perf.steps() != 0`, which is never true natively, so its call of `job` is not an edge.
+pub const STACK_FIBER_FN: str = "std.tasks.fiber_spawn"
+/// The index of [[STACK_FIBER_FN]]'s `job` parameter.
+priv const STACK_FIBER_JOB_PARAM: u64 = 0u64
 
 /// The program's call graph for stack bounds, one node per unit in input order.
 pub struct StackGraph {
@@ -66,6 +72,8 @@ pub fn stack_graph(units: [LinkUnit], target: str) -> StackGraph {
     let fork_word = compiler.symbol_hash(compiler.public_symbol(STACK_FORK_FN)).a
     let carrier_fn = STACK_NO_NEXT
     let carrier_word = compiler.symbol_hash(compiler.public_symbol(STACK_CARRIER_FN)).a
+    let fiber_fn = STACK_NO_NEXT
+    let fiber_word = compiler.symbol_hash(compiler.public_symbol(STACK_FIBER_FN)).a
     for i in 0..n {
         let h: compiler.SymbolHash = match units[i].symbol {
             .Some(name) => compiler.symbol_hash(name)
@@ -75,6 +83,7 @@ pub fn stack_graph(units: [LinkUnit], target: str) -> StackGraph {
         if w != 0u64 { by_word.insert(w, i) }
         if w == fork_word { fork_fn = i }
         if w == carrier_word { carrier_fn = i }
+        if w == fiber_word { fiber_fn = i }
         sym.push(h)
     }
     let bodies: Vec<StackBody> = Vec.with_capacity(n)
@@ -118,6 +127,7 @@ pub fn stack_graph(units: [LinkUnit], target: str) -> StackGraph {
         for src in bodies[v].closure_calls {
             if v == fork_fn && src is StackSrc.Param { at } && at == STACK_FORK_JOB_PARAM { continue }
             if v == carrier_fn && src is StackSrc.Param { at } && at == STACK_CARRIER_WORK_PARAM { continue }
+            if v == fiber_fn && src is StackSrc.Param { at } && at == STACK_FIBER_JOB_PARAM { continue }
             let targets = stack_src_units(src, reach[v])
             if targets.len() == 0u64 { edges.push(StackEdge.Indirect); continue }
             for t in targets { edges.push(StackEdge.Call { to: t }) }

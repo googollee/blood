@@ -131,3 +131,36 @@ test "stack_bounds_table_ll lists each job's closure adapter, weakly, beside its
     assert ll.contains("{ i64 1, [1 x { ptr, i64 }] [{ ptr, i64 } { ptr $thunk, i64 2904 }] }")
     assert ll.contains("define hidden i64 @${compiler.STACK_BOUNDS_SYM}()")
 }
+
+priv const SG_TASKS_FIBER: str = "namespace std.tasks;\npub fn sg_fork(job: || -> ()) -> u64 { std.rt.stack_sched_fork(0u64, job) }\npub fn fiber_spawn(job: || -> ()) -> u64 { job(); 0u64 }\n"
+
+priv const SG_APP_FIBER: str = "namespace sg;\nfn spin(n: u64) -> u64 { if n == 0u64 { 0u64 } else { spin(n - 1u64) } }\nfn main() -> u8 {\n    let a = std.tasks.sg_fork(|| -> () { let _ = std.tasks.fiber_spawn(|| -> () { let _ = spin(3u64) }) })\n    let b = std.tasks.sg_fork(|| -> () { let _ = spin(3u64) })\n    if a + b == 0u64 { 0u8 } else { 1u8 }\n}\n"
+
+test "fiber_spawn's job is neither an edge nor a fork job: only the VM runs it" {
+    provide { std.os.Libc } {
+        let target = blood.drive_core.host_target_triple()
+        let closed = try { ed_k2_close_files([("std/rt.blood", SG_RT), ("std/tasks.blood", SG_TASKS_FIBER), ("src/sg.blood", SG_APP_FIBER)], "sg.main", target)? } catch {
+            compiler.BodyGap { reason } => { std.test.assert_eq("close failed: $reason", reason, ""); return }
+            NotFound {} => { assert false; return }
+        }
+        let (prog, _) = closed
+        let units: Vec<blood.link.LinkUnit> = []
+        for u in prog.units { units.push(u.unit.clone()) }
+        let g = blood.link.stack_graph(units.view_of(), target)
+        assert g.jobs.len() == 2u64
+        let b = blood.link.stack_bounds(g.nodes.view_of())
+        let bounded: u64 = 0u64
+        let cycles: u64 = 0u64
+        for j in g.jobs {
+            let path = blood.link.stack_bound_path(b, j)
+            if b.why[j] is blood.link.StackWhy.Bounded {
+                bounded += 1u64
+                assert !sg_path_has(g, path, "spin")
+            } else {
+                assert (b.why[j] is blood.link.StackWhy.Cycle)
+                cycles += 1u64
+            }
+        }
+        assert bounded == 1u64 && cycles == 1u64
+    }
+}
