@@ -1,49 +1,53 @@
-/// A concurrent prime sieve under `std.tasks.StackTasks`: one forked task per prime below
-/// [[LIMIT]], each linked to the next by a `Channel`. Every task parks on a small stack of its own,
-/// so the process runs on `BLOOD_THREADS` threads. Exits 0 when the sieve finds [[PRIMES]] primes.
+/// A concurrent prime sieve under `std.tasks.StackTasks`. A `generate` task sends `2..LIMIT` down
+/// a chain of channels. `main` reads the chain's far end: each number that arrives there is a
+/// prime, and for it `main` forks a `filter` task that drops that prime's multiples and extends the
+/// chain by one channel. Every task parks on a small stack of its own, so the process runs on
+/// `BLOOD_THREADS` threads. Exits 0 when the sieve finds the 2262 primes below 20000.
 namespace bench.stack_tasks;
 
 /// The sieve runs over `2..LIMIT`.
 priv const LIMIT: u64 = 20000u64
 
-/// The primes below [[LIMIT]]: one stage task each.
-priv const PRIMES: u64 = 2262u64
-
 /// Each channel's capacity.
 priv const DEPTH: u64 = 16u64
 
-/// One stage: the first number to arrive is its prime; later ones it does not divide go on.
-/// The last stage passes nothing on. Returns the prime, or 0 when nothing arrived.
-priv fn stage(inp: std.sync.Channel<u64>, out: std.sync.Channel<u64>, last: bool) -> u64 {
-    let p = inp.recv() ?? 0u64
-    if p != 0u64 {
-        loop {
-            let v = inp.recv() ?? break
-            if !last && v % p != 0u64 { let _ = out.send(v) }
-        }
+/// The channels made up front: 2 and the odd numbers bound the primes below [[LIMIT]]. A fork
+/// views the vector, so `main` cannot grow it while the chain runs.
+priv const POOL: u64 = LIMIT / 2u64 + 1u64
+
+/// The primes below 20000.
+priv const PRIMES: u64 = 2262u64
+
+/// Sends `2..LIMIT` into `out`, then closes it.
+priv fn generate(out: std.sync.Channel<u64>) {
+    for v in 2u64..LIMIT { let _ = out.send(v) }
+    out.close()
+}
+
+/// Passes on each number from `inp` that `p` does not divide, then closes `out`.
+priv fn filter(inp: std.sync.Channel<u64>, out: std.sync.Channel<u64>, p: u64) {
+    loop {
+        let v = inp.recv() ?? break
+        if v % p != 0u64 { let _ = out.send(v) }
     }
     out.close()
-    p
 }
 
 pub fn main() -> u8 {
     let chans: Vec<std.sync.Channel<u64>> = Vec.new_linear<std.sync.Channel<u64>>()
-    for _ in 0..PRIMES + 1u64 { chans.push_linear(std.sync.Channel.new<u64>(DEPTH)) }
+    for _ in 0..POOL { chans.push_linear(std.sync.Channel.new<u64>(DEPTH)) }
     let found = provide { std.tasks.Tasks = std.tasks.StackTasks } {
         scope {
-            let ts: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
-            for i in 0..PRIMES {
-                ts.push_linear(fork { stage(chans[i], chans[i + 1u64], i + 1u64 == PRIMES) })
-            }
-            for v in 2u64..LIMIT { let _ = chans[0].send(v) }
-            chans[0].close()
+            let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            ts.push_linear(fork { generate(chans[0]) })
             let n: u64 = 0u64
-            ts.drain_with(|move t: std.tasks.Task<u64, std.tasks.NoError>| -> () {
-                match std.tasks.Task.join(move t) {
-                    std.Result.Ok { value } => if value != 0u64 { n = n + 1u64 },
-                    std.Result.Err { .. } => {},
-                }
-            })
+            loop {
+                let p = chans[n].recv() ?? break
+                let i = n
+                ts.push_linear(fork { filter(chans[i], chans[i + 1u64], p) })
+                n = n + 1u64
+            }
+            ts.drain_with(|move t: std.tasks.Task<(), std.tasks.NoError>| -> () { let _ = std.tasks.Task.join(move t) })
             n
         }
     }

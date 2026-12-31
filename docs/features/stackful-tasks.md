@@ -74,22 +74,25 @@ Times are from a 2-vCPU KVM guest.
 
 ## The sieve
 
-`bench/stack-tasks` is a concurrent prime sieve under `std.tasks.StackTasks`: 2263 `Channel`s of
-capacity 16 and one forked `stage` task per prime below 20000 (2262 tasks). Each stage keeps
-the first number to arrive as its prime and passes on the ones it does not divide. Its README gives
-the build and run commands. The tests `StackTasks: a sieve with one task per prime ...` in
-`std/tasks_stack_tests.blood` run the same sieve at N=2000 and N=20000.
+`bench/stack-tasks` is a concurrent prime sieve under `std.tasks.StackTasks`. A `generate` task
+sends `2..20000` down a chain of `Channel`s of capacity 16. `main` reads the chain's far end: each
+number that arrives is a prime, and for it `main` forks a `filter` task that drops its multiples and
+extends the chain, 2262 filters in all. A fork views the channel vector, so `main` cannot grow it
+while the chain runs: it makes `20000 / 2 + 1` channels up front. Its README gives the build and run
+commands.
 
-The stage job's bound is 2904 B (`BLOOD_STACK_BOUNDS=report`), so it runs on a 16 KiB stack.
+The `filter` and `generate` jobs are bounded at 2888 B and 2872 B (`BLOOD_STACK_BOUNDS=report`), so
+each runs on a 16 KiB stack. Filters for large primes finish early, so about 1240 task stacks are
+mapped at the peak.
 
 | N=20000, release build | Fixed 256 KiB stacks | `BLOOD_STACK_BOUNDS=1` |
 | --- | --- | --- |
-| Wall time, 2 carriers | 0.72 s | 0.68 s |
-| Wall time, 1 carrier | 1.26 s | 1.25 s |
+| Wall time, 2 carriers | 0.61 s | 0.59 s |
+| Wall time, 1 carrier | 1.76 s | 1.74 s |
 | OS threads | the width (1 or 2) | the width (1 or 2) |
 | Each task's mapping | 264 KiB plus a 4 KiB guard page | 24 KiB plus a 4 KiB guard page |
-| Virtual size, 1 carrier | 598 MB | 74 MB |
-| Peak RSS | 37 MB | 37 MB |
+| Peak virtual size, 1 carrier | 370 MB | 72 MB |
+| Peak RSS | 49 MB | 49 MB |
 
 A stack's pages are touched only as deep as the task runs, so the bound shrinks the address space,
 not the resident set. Each mapping also holds the two per-task state blocks and the control block
@@ -276,7 +279,7 @@ the task stack:
 
 | Fork body (release build) | Bound |
 | --- | --- |
-| sieve stage (`Channel.recv`, `Channel.send`) | 2904 B |
+| sieve `filter` (`Channel.recv`, `Channel.send`) | 2888 B |
 | `Channel.send` / `Channel.recv` alone | 2824 B / 2544 B |
 | `std.tasks.sleep` | 1560 B |
 | `Vec` push and sort | 1488 B |
@@ -362,6 +365,9 @@ The code is `blood.link.stack_graph` (`compiler/link/stack_graph.blood`), `blood
 - The kernel-waiter count is one count for the process: any thread asleep in a raw park makes every
   hooked wake do the futex system call.
 - `carrier_limit()` returns the number of carriers, though a parked task holds none.
+- Deep `scope` nesting is slow. The sieve written as a recursion with one `scope` per stage, each
+  forking that stage's filter, gives the same 2262 tasks 2262 nested scopes and takes 13.4 s of CPU
+  on one carrier, against 1.7 s with one `scope`; the cost was not traced.
 - Carriers run for the life of the process, waking once a second when idle.
 
 ### Stack bounds
