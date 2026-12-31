@@ -10,6 +10,9 @@
 ///   switches to the stack pointer stored in the first word at `arg` with `entry`'s result,
 ///   discarding the task stack: the word holds the side that last switched in.
 ///
+/// - `@__blood_stack_bounds() -> table` is the link's stack bound table ([[stack_bounds_table_ll]]),
+///   or `0`: a weak `0` here, which the table object's strong definition replaces.
+///
 /// The first frame's `rbp` is `0`, so a frame-pointer walk stops at the task stack's base.
 /// Only x86-64 ELF has them; on any other target all three trap.
 namespace compiler;
@@ -18,6 +21,7 @@ namespace compiler;
 pub const STACK_SWITCH_SYM: str = "__blood_stack_switch"
 pub const STACK_INIT_SYM: str = "__blood_stack_init"
 pub const STACK_START_SYM: str = "__blood_stack_start"
+pub const STACK_BOUNDS_SYM: str = "__blood_stack_bounds"
 
 /// Bytes of the first frame `@__blood_stack_init` lays: six callee-saved registers and the
 /// return address into `@__blood_stack_start`.
@@ -28,12 +32,13 @@ pub fn stack_switch_supported(target: LlvmTarget) -> bool {
     target is LlvmTarget.X86_64Linux
 }
 
-/// Emits the three stack-switch symbols with linkage word `link`.
+/// Emits the stack-switch symbols and the weak `0` stack bound table with linkage word `link`.
 pub fn push_stack_switch_runtime(mut out: str, link: str, target: LlvmTarget) {
     if !stack_switch_supported(target) {
         out.push("define ${link}i64 @${STACK_SWITCH_SYM}(i64 %from, i64 %to, i64 %val) cold noinline #0 {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n")
         out.push("define ${link}i64 @${STACK_INIT_SYM}(i64 %top, i64 %start_fn, i64 %arg) cold noinline #0 {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n")
         out.push("define ${link}void @${STACK_START_SYM}() cold noinline #0 {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n\n")
+        out.push("define ${link}i64 @${STACK_BOUNDS_SYM}() noinline #0 {\nentry:\n  ret i64 0\n}\n\n")
         return
     }
     // `naked`: the body is the whole function, with no prologue, so the pushes are the frame.
@@ -44,6 +49,7 @@ pub fn push_stack_switch_runtime(mut out: str, link: str, target: LlvmTarget) {
     // returns, `%rax` holds its result and the stack at `(%r13)` is the side that last switched in.
     let start_asm = "movq %r13, %rdi\\0Acallq *%r12\\0Amovq (%r13), %rsp\\0A$pops"
     out.push("define ${link}void @${STACK_START_SYM}() naked noinline nounwind {\nentry:\n  call void asm sideeffect \"$start_asm\", \"\"()\n  unreachable\n}\n")
+    out.push("define weak ${link}i64 @${STACK_BOUNDS_SYM}() noinline #0 {\nentry:\n  ret i64 0\n}\n")
     // Frame from low to high: r15, r14, r13 = arg, r12 = entry, rbx, rbp = 0, return address.
     // After the six pops and `retq`, `%rsp` is `sp0`: aligned, with two zero words above it.
     push_ir_fn(mut out, "define ${link}i64 @${STACK_INIT_SYM}(i64 %top, i64 %start_fn, i64 %arg) noinline #0", [
@@ -65,3 +71,31 @@ pub fn push_stack_switch_runtime(mut out: str, link: str, target: LlvmTarget) {
     out.push("\n")
 }
 
+
+/// The link's stack bound table for `target`: the strong `@__blood_stack_bounds()`, returning the
+/// address of `{ count, [count x { code, bytes }] }`, one row per bounded fork job in `bounds`
+/// (by the job's symbol hash). `code` is the address of the job's closure adapter
+/// ([[closure_thunk_symbol]]), what a fork's job value holds; each adapter is an `extern_weak`
+/// reference, so a job whose adapter the program never emitted reads `0` and matches no fork.
+pub fn stack_bounds_table_ll(target: str, bounds: [(SymbolHash, u64)], attrs: TargetCpuAttrs) -> str {
+    let parsed = target_from_triple(target)
+    let out = "source_filename = \"blood\"\n"
+    match parsed {
+        .Some(t) => push_target_header(mut out, t, target)
+        .None => out.push("target triple = \"${target}\"\n")
+    }
+    let rows: Vec<str> = Vec.with_capacity(bounds.len())
+    for b in bounds {
+        let thunk = closure_thunk_symbol(b.0)
+        out.push("declare extern_weak void $thunk()\n")
+        rows.push("{ ptr, i64 } { ptr $thunk, i64 ${b.1} }")
+    }
+    let n = bounds.len()
+    out.push("@__blood_stack_bounds_table = private constant { i64, [$n x { ptr, i64 }] } { i64 $n, [$n x { ptr, i64 }] [${std.text.join(rows, ", ")}] }\n")
+    out.push("define hidden i64 @${STACK_BOUNDS_SYM}() #0 {\nentry:\n  ret i64 ptrtoint (ptr @__blood_stack_bounds_table to i64)\n}\n")
+    out.push(match parsed {
+        .Some(t) => unit_attrs_for(unit_unwind(t, false), t, attrs)
+        .None => unit_attrs(.None)
+    })
+    out
+}

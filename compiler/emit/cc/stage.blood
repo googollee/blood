@@ -102,10 +102,13 @@ priv fn emit_stage_jobs(
     let st = CcStage { jobs: [], staged: [], seen: Set.with_capacity<blood.Hash>(n), reused: 0 }
     let dir_ready: bool = false
     let unverified = cfg.cc.trust is .Unverified
-    let bypass = cfg.remarks || cc_is_profile(cfg.cc) || unverified
+    // The stack report needs every object's frame sidecar: like remarks, it skips the host cache
+    // and std backing objects, and reuses a local object only beside its sidecar.
+    let frames = emit_stack_frames_on()
+    let bypass = cfg.remarks || frames || cc_is_profile(cfg.cc) || unverified
     let can_touch_host = !bypass && cfg.host_cache_access is HostCacheAccess.ReadWrite
         && match host_cache { .Some(d) => emit_host_dir_writable(d), .None => false }
-    let backing_spec_opt: Option<BackingObjSpec> = if pgo_use || unverified {
+    let backing_spec_opt: Option<BackingObjSpec> = if pgo_use || unverified || frames {
         .None
     } else {
         emit_backing_spec_active(cfg.cc, cfg.purpose, cfg.remarks, backing_objs)
@@ -143,7 +146,8 @@ priv fn emit_stage_jobs(
             Option.Some { value: yaml } => have_obj && emit_regular_file_present(yaml, false)
             Option.None => true
         }
-        if !unverified && have_obj && have_remarks {
+        let have_frames = !frames || (have_obj && emit_regular_file_present(emit_obj_frames_path(obj), false))
+        if !unverified && have_obj && have_remarks && have_frames {
             if pgo_use {
                 if emit_pgo_note_read(blob_path(objs_dir, BlobKind.Pgo, key_hash), key_hash) is Option.Some { value: note } {
                     PgoReportBuilder.add_note(mut pgo_builder, note)
@@ -233,6 +237,7 @@ priv fn emit_stage_jobs(
 priv fn emit_libllvm_objs(plan: EmitPlan, cc: CcIdentity, jobs: Vec<CcJob>) -> Vec<LlvmEmitResult> needs { std.os.Libc } fails { LlvmFault } {
     let l = libllvm_load()?
     let o = emit_llvm_options(cc)
+    o.frames = emit_stack_frames_on()
     let n: u64 = jobs.len()
     let unit_indices: Vec<u64> = Vec.with_capacity(n)
     let levels: Vec<i32> = Vec.with_capacity(n)
@@ -618,7 +623,7 @@ priv fn compile_objects_backed(
                     if done.in_host && st.jobs[j].cached is .Some(cp) {
                         st.host_paths.insert(st.jobs[j].obj_name.clone(), cp.clone())
                     }
-                    if done.digest is .Some(dig) && raw[j] is LlvmEmitResult.Ok { bytes } {
+                    if done.digest is .Some(dig) && raw[j] is LlvmEmitResult.Ok { bytes, .. } {
                         obj_digests.insert(st.jobs[j].obj_name.clone(), (bytes.len(), dig))
                         owned[j] = true
                     }
@@ -786,4 +791,15 @@ priv fn compile_objects_backed(
         staged_dir: stage_dir, backing_paths: move st.backing_paths,
         host_paths: move st.host_paths, pgo: PgoReportBuilder.finish(move pgo_builder),
     }
+}
+
+/// What this build does with stack bounds ([[blood.link.STACK_BOUNDS_ENV]]), or `None` when the
+/// variable names no mode.
+pub fn emit_stack_bounds_mode() -> Option<blood.link.StackBoundsMode> needs { std.os.Libc } {
+    blood.link.stack_bounds_mode_of(blood.drive_core.env_text(blood.link.STACK_BOUNDS_ENV))
+}
+
+/// Whether this build keeps each function's frame size for stack bounds.
+pub fn emit_stack_frames_on() -> bool needs { std.os.Libc } {
+    if emit_stack_bounds_mode() is .Some(mode) { !(mode is blood.link.StackBoundsMode.Off) } else { false }
 }

@@ -4960,7 +4960,7 @@ test "emit_write_objs_par writes more objects than its workers and answers each 
             } else {
                 let b = std.bytes.Bytes.new()
                 for _r: u64 in 0..(j % 7u64 + 1u64) * 50u64 { b.push_str("obj $j;") }
-                raw.push(LlvmEmitResult.Ok { bytes: b })
+                raw.push(LlvmEmitResult.Ok { bytes: b, frames: [] })
             }
         }
 
@@ -4973,7 +4973,7 @@ test "emit_write_objs_par writes more objects than its workers and answers each 
                 .Ok(d) => d.digest
                 .Err(f) => fail f
             }
-            if raw[slot_of_job[j]] is LlvmEmitResult.Ok { bytes } {
+            if raw[slot_of_job[j]] is LlvmEmitResult.Ok { bytes, .. } {
                 let h = written ?? fail EmitFault.BodyGap { item: "test", reason: "object $j answered no digest" }
                 assert h.eq(emit_obj_cas_digest(bytes.view_of()))
                 let disk = std.bytes.Bytes.new()
@@ -6318,7 +6318,7 @@ test "emit_write_objs_par direct-publishes skewed host batch and falls back when
             } else {
                 let b = std.bytes.Bytes.new()
                 for _r: u64 in 0..(j % 6u64 + 1u64) * 32u64 { b.push_str("c$j;") }
-                raw.push(LlvmEmitResult.Ok { bytes: b })
+                raw.push(LlvmEmitResult.Ok { bytes: b, frames: [] })
             }
         }
         let writes = emit_write_objs_par(jobs, raw, slot_of_job, .Host { replace: .KeepIdentical })?

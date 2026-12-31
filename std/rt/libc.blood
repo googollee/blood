@@ -35,7 +35,10 @@ pub enum std.rt.CStrPtr {
 pub shareable extern service std.rt.RtSys {
     priv fn strlen(p: std.rt.CStrPtr) -> u64 = "strlen";
     /// Reads clock `clock` into `ts`, returning 0 on success.
-    @target(os: "linux", os: "macos") fn clock_gettime(clock: i32, mut ts: std.os.Timespec) -> i32 = "clock_gettime";
+    ///
+    /// `@bound(128)`: glibc 2.41 keeps 8 bytes and calls the vDSO, whose `__vdso_clock_gettime` takes
+    /// about 56 more (Linux 6.12, x86-64); the syscall fallback uses no user stack.
+    @target(os: "linux", os: "macos") @bound(128) fn clock_gettime(clock: i32, mut ts: std.os.Timespec) -> i32 = "clock_gettime";
     /// Reads Darwin clock `clock` directly in nanoseconds (returns `0` on failure), avoiding
     /// `Timespec` conversion and providing native tick resolution on `CLOCK_UPTIME_RAW`.
     @target(os: "macos") priv fn clock_gettime_nsec_np(clock: i32) -> u64 = "clock_gettime_nsec_np";

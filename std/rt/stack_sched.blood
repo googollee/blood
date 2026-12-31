@@ -26,13 +26,25 @@
 /// `epoll_wait` while tasks wait on descriptors; at most [[STACK_SCHED_NAP_NS]] while it has parked
 /// tasks.
 ///
-/// A finished job's stack goes to its carrier's free list of up to [[STACK_SCHED_FREE_MAX]] stacks,
-/// and the next fork there starts on it from its first frame.
+/// A fork's stack is sized by its job's bound when the link put one in the stack bound table
+/// ([[stack_job_bytes]]), else it is [[STACK_TASK_BYTES]]. A finished job's stack goes to its
+/// carrier's free list for its size class, of up to [[STACK_SCHED_FREE_MAX]] stacks each, and the
+/// next fork of that class there starts on it from its first frame.
 namespace std.rt;
 
-/// Bytes of the stack each forked job runs on.
+/// Bytes of the stack a forked job with no bound runs on, and of the largest size class.
 pub const STACK_TASK_BYTES: u64 = 262144u64;
-/// How many finished stacks a thread keeps for later forks; past this a finished stack is unmapped.
+/// The smallest size class; each next class doubles, up to [[STACK_TASK_BYTES]].
+pub const STACK_CLASS_MIN: u64 = 16384u64;
+/// How many size classes there are, [[STACK_CLASS_MIN]] through [[STACK_TASK_BYTES]].
+priv const STACK_CLASSES: u64 = 5u64;
+/// What a task stack holds above its job's bound besides the closure packet: the entry frames
+/// down to the job (the first frame, `stack_entry`, the job runner and the closure adapter).
+pub const STACK_ENTRY_RESERVE: u64 = 1024u64;
+/// Room for a signal frame and its handler: only the crash signals run on an alternate stack.
+pub const STACK_SIGNAL_RESERVE: u64 = 8192u64;
+/// How many finished stacks of one size class a thread keeps for later forks; past this a finished
+/// stack is unmapped.
 pub const STACK_SCHED_FREE_MAX: u64 = 64u64;
 /// The longest the root sleeps with parked tasks, so a word another thread changes is seen.
 pub const STACK_SCHED_NAP_NS: u64 = 1_000_000u64;
@@ -53,10 +65,14 @@ priv const STACK_G_ALIVE: u64 = 40u64;
 priv const STACK_G_ALIVE_CAP: u64 = 48u64;
 priv const STACK_G_ALIVE_USED: u64 = 56u64;
 priv const STACK_G_ALIVE_LEN: u64 = 64u64;
+/// The link's stack bound table, sorted ([[stack_bounds_sorted]]); `0` until the first fork reads it.
+priv const STACK_G_BOUNDS: u64 = 72u64;
 priv const STACK_G_CARRIERS: u64 = 128u64;
 priv const STACK_G_PARTS: u64 = 4096u64;
 priv const STACK_G_PARTS_MAX: u64 = 4096u64;
 priv const STACK_G_BYTES: u64 = 36864u64;
+/// [[STACK_G_BOUNDS]] once the first fork found no table.
+priv const STACK_BOUNDS_NONE: u64 = 1u64;
 /// A removed entry of the live set.
 priv const ALIVE_TOMB: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
 /// Tag bits of a carrier thread's start argument (`pool_thread_entry`); the carrier's index sits
@@ -68,8 +84,7 @@ priv const STACK_ARG_INDEX_SHIFT: u64 = 48u64;
 priv const SCHED_CURRENT: u64 = 0u64;
 priv const SCHED_HEAD: u64 = 8u64;
 priv const SCHED_TAIL: u64 = 16u64;
-priv const SCHED_FREE: u64 = 24u64;
-priv const SCHED_FREE_LEN: u64 = 32u64;
+// Words 24 and 32 are spare.
 priv const SCHED_BUCKETS: u64 = 40u64;
 priv const SCHED_PARKED: u64 = 48u64;
 priv const SCHED_TIMED: u64 = 56u64;
@@ -99,7 +114,10 @@ priv const SCHED_EPOLL: u64 = 160u64;
 priv const SCHED_EFD: u64 = 168u64;
 priv const SCHED_FDS: u64 = 176u64;
 priv const SCHED_TURNS: u64 = 184u64;
-priv const SCHED_BYTES: u64 = 192u64;
+/// Each size class's free list head, then its length.
+priv const SCHED_FREE: u64 = 192u64;
+priv const SCHED_FREE_LEN: u64 = 232u64;
+priv const SCHED_BYTES: u64 = 272u64;
 /// Keys an inbox holds; past this the thread readies every parked task.
 priv const SCHED_IN_MAX: u64 = 64u64;
 /// [[SCHED_SLEEPING]] of a root asleep on its nap word, and of one asleep in `epoll_wait`.
@@ -366,7 +384,9 @@ priv fn stack_sched_signal(p: u64) {
     if sleeping == SLEEP_FUTEX {
         wake_all_u32_raw(p + SCHED_NAP)
     } else if sleeping == SLEEP_EPOLL {
-        let _ = linux_trigger_eventfd((rt_load_u64(p, SCHED_EFD) - 1u64).to_i32())
+        // A system call with no bound of its own, so a task makes it on the carrier's stack.
+        let fd = (rt_load_u64(p, SCHED_EFD) - 1u64).to_i32()
+        stack_on_carrier({ => let _ = linux_trigger_eventfd(fd) })
     }
 }
 
@@ -470,6 +490,182 @@ priv fn stack_alive_find(g: u64, id: u64) -> u64 {
     }
 }
 
+/// Starts `job` on a task stack, counted on the scope word `live` (already counted by the caller)
+/// until it ends, and returns the task's id; with no stack to be had (another target, a refused
+/// mapping), runs `job` at once on this stack and returns `0`. This is the fork boundary that
+/// stack bounds look for: the closures reaching `job` are the jobs a stack is sized for, and the
+/// inline call is not counted in this function's own bound.
+pub fn stack_sched_fork(live: u64, job: || -> ()) -> u64 {
+    let (code, env, pay) = stack_job_parts(job)
+    let id = stack_sched_spawn(live, code, env, pay)
+    if id != 0u64 { return id }
+    job()
+    0u64
+}
+
+/// Runs `work` on the carrier's own stack when called on a task stack, and in place anywhere else:
+/// the other boundary stack bounds look for, so `work` (code that may run deep, such as the pool's
+/// handoff before a wait) is not counted in a task's bound. Only the stack changes: `work` sees the
+/// task's runtime state, but this thread runs no task meanwhile, so a wait in `work` waits as the
+/// carrier's root does (running other tasks on top of `work`, or parking the thread) and a nested
+/// call runs in place. Runs in place under the BIR VM and when a sanitizer's fibre hooks are in the
+/// image ([[task_stack_call]]). A trap that unwinds out of `work` (only inside an `@export` frame of
+/// the task's own; elsewhere a trap ends the process) restores this thread's current task through
+/// an unwind cleanup node ([[stack_on_carrier_unwound]]).
+pub fn stack_on_carrier(work: || -> ()) {
+    let s = if std.perf.steps() != 0 { 0u64 } else { tls_get(TLS_STACK_SCHED) }
+    let cur = if s == 0u64 { 0u64 } else { rt_load_u64(s, SCHED_CURRENT) }
+    if cur != 0u64 {
+        let (code, env, _) = stack_job_parts(work)
+        let node = JobEnv { cell: 0u64, w1: 0u64, w2: 0u64, w3: 0u64, w4: 0u64 }
+        let node_at = job_env_addr(node)
+        let tracked = tls_get(std.sync.TLS_EXPORT_DEPTH) != 0u64
+        let cleanup_env: u64 = 0u64
+        if tracked {
+            let (ccode, cenv, cpay) = stack_job_parts({ => stack_on_carrier_unwound(s, cur) })
+            cleanup_env = if cpay == 0u64 { 0u64 } else { cenv }
+            unwind_cleanup_push(node_at, ccode, cleanup_env)
+        }
+        rt_store_u64(s, SCHED_CURRENT, 0u64)
+        let ran = task_stack_call(cur, code, env)
+        rt_store_u64(s, SCHED_CURRENT, cur)
+        if tracked {
+            unwind_cleanup_pop(node_at)
+            let _ = std.u64.black_box(node_at);
+            let _ = std.u64.black_box(cleanup_env);
+        }
+        if ran { return () }
+    }
+    work()
+}
+
+/// The link's stack bound table ([[compiler.stack_bounds_table_ll]]): `0`, or `{ count, rows }`
+/// with each row a bounded fork job's code address and bound.
+priv shareable extern service StackBoundsSys {
+    @bound(16) fn table() -> u64 = "__blood_stack_bounds";
+}
+
+/// The bound the link put in its table for the job whose code is at `code`, or `0` for none: a
+/// binary search of the table sorted by code address ([[stack_bounds_sorted]]).
+priv fn stack_job_bound(code: u64) -> u64 {
+    let g = stack_table()
+    if g == 0u64 || code == 0u64 { return 0u64 }
+    let t = stack_bounds_sorted(g)
+    if t == STACK_BOUNDS_NONE { return 0u64 }
+    stack_bounds_find(t, code)
+}
+
+/// The bound of the row for `code` in the sorted table `t` (`{ count, rows }`), or `0` for none.
+priv fn stack_bounds_find(t: u64, code: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi = rt_load_u64(t, 0u64)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let at = rt_load_u64(t, 8u64 + mid * 16u64)
+        if at == code { return rt_load_u64(t, 16u64 + mid * 16u64) }
+        if at < code { lo = mid + 1u64 } else { hi = mid }
+    }
+    0u64
+}
+
+/// The link's table copied once into `g`'s [[STACK_G_BOUNDS]] and sorted by code address, as
+/// `{ count, rows }`, or [[STACK_BOUNDS_NONE]] when the link put none in. A row whose adapter the
+/// program never emitted (code `0`) is left out. The first fork builds it under [[STACK_G_LOCK]].
+priv fn stack_bounds_sorted(g: u64) -> u64 {
+    let ready = atomic_load_at<u64>(g + STACK_G_BOUNDS, std.sync.Ordering.Acquire)
+    if ready != 0u64 { return ready }
+    mutex_lock_raw(g + STACK_G_LOCK)
+    let again = atomic_load_at<u64>(g + STACK_G_BOUNDS, std.sync.Ordering.Acquire)
+    let t = if again != 0u64 { again } else { stack_bounds_sort_copy() }
+    atomic_store_at<u64>(g + STACK_G_BOUNDS, t, std.sync.Ordering.Release)
+    mutex_unlock_raw(g + STACK_G_LOCK)
+    t
+}
+
+/// A sorted copy of the link's table, or [[STACK_BOUNDS_NONE]].
+priv fn stack_bounds_sort_copy() -> u64 {
+    let src = provide { StackBoundsSys } { StackBoundsSys.table() }
+    if src == 0u64 { return STACK_BOUNDS_NONE }
+    let rows = rt_load_u64(src, 0u64)
+    let t = stack_zeroed(8u64 + rows * 16u64 + 8u64)
+    let n: u64 = 0u64
+    for i: u64 in 0u64..rows {
+        let code = rt_load_u64(src, 8u64 + i * 16u64)
+        if code == 0u64 { continue }
+        rt_store_u64(t, 8u64 + n * 16u64, code)
+        rt_store_u64(t, 16u64 + n * 16u64, rt_load_u64(src, 16u64 + i * 16u64))
+        n += 1u64
+    }
+    rt_store_u64(t, 0u64, n)
+    stack_bounds_heap_sort(t + 8u64, n)
+    t
+}
+
+/// Sorts the `n` 16-byte rows at `rows` by their first word: a heap sort, with no recursion so
+/// the fork path keeps its stack bound.
+priv fn stack_bounds_heap_sort(rows: u64, n: u64) {
+    if n < 2u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        stack_bounds_sift(rows, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        stack_bounds_swap(rows, 0u64, end)
+        stack_bounds_sift(rows, 0u64, end)
+    }
+}
+
+/// Moves row `at` down the max-heap of the first `n` rows at `rows`.
+priv fn stack_bounds_sift(rows: u64, at: u64, n: u64) {
+    let i = at
+    loop {
+        let l = 2u64 * i + 1u64
+        if l >= n { break }
+        let r = l + 1u64
+        let big = if r < n && rt_load_u64(rows, r * 16u64) > rt_load_u64(rows, l * 16u64) { r } else { l }
+        if rt_load_u64(rows, big * 16u64) <= rt_load_u64(rows, i * 16u64) { break }
+        stack_bounds_swap(rows, i, big)
+        i = big
+    }
+}
+
+/// Swaps rows `a` and `b` at `rows`.
+priv fn stack_bounds_swap(rows: u64, a: u64, b: u64) {
+    for w: u64 in 0u64..2u64 {
+        let x = rt_load_u64(rows, a * 16u64 + w * 8u64)
+        rt_store_u64(rows, a * 16u64 + w * 8u64, rt_load_u64(rows, b * 16u64 + w * 8u64))
+        rt_store_u64(rows, b * 16u64 + w * 8u64, x)
+    }
+}
+
+
+/// The stack bytes a fork of the job at `code` with a `pay`-byte packet runs on: with a bound,
+/// the bound plus the packet, [[STACK_ENTRY_RESERVE]] and [[STACK_SIGNAL_RESERVE]], rounded up to
+/// the smallest size class that holds it (or to whole pages past the largest); else
+/// [[STACK_TASK_BYTES]].
+pub fn stack_job_bytes(code: u64, pay: u64) -> u64 {
+    let bound = stack_job_bound(code)
+    if bound == 0u64 { return STACK_TASK_BYTES }
+    let need = bound + ((pay + 15u64) & ~15u64) + STACK_ENTRY_RESERVE + STACK_SIGNAL_RESERVE
+    if need > STACK_TASK_BYTES { return (need + TASK_STACK_GUARD_BYTES - 1u64) & ~(TASK_STACK_GUARD_BYTES - 1u64) }
+    loop (b: u64 = STACK_CLASS_MIN) {
+        if b >= need { break b }
+        continue(b * 2u64)
+    }
+}
+
+/// The size class of a `bytes`-byte task stack, or [[STACK_CLASSES]] for a size that is none.
+priv fn stack_class(bytes: u64) -> u64 {
+    for c: u64 in 0u64..STACK_CLASSES {
+        if bytes == STACK_CLASS_MIN << c { return c }
+    }
+    STACK_CLASSES
+}
+
+
 /// Queues `code(env)` (a closure's parts; the `pay`-byte packet at `env` is copied) to run on a
 /// task stack, counted on the scope word `live` until it ends, and returns the task's id, or `0`
 /// when no stack could be had (the caller then runs the job itself). The caller has already
@@ -479,13 +675,15 @@ pub fn stack_sched_spawn(live: u64, code: u64, env: u64, pay: u64) -> u64 {
     let s = stack_sched()
     let g = stack_table()
     stack_sched_start(g)
-    let free = rt_load_u64(s, SCHED_FREE)
+    let bytes = stack_job_bytes(code, pay)
+    let class = stack_class(bytes)
+    let free = if class < STACK_CLASSES { rt_load_u64(s, SCHED_FREE + class * 8u64) } else { 0u64 }
     let ctl = if free != 0u64 {
-        rt_store_u64(s, SCHED_FREE, rt_load_u64(free, STK_NEXT))
-        rt_store_u64(s, SCHED_FREE_LEN, rt_load_u64(s, SCHED_FREE_LEN) - 1u64)
+        rt_store_u64(s, SCHED_FREE + class * 8u64, rt_load_u64(free, STK_NEXT))
+        rt_store_u64(s, SCHED_FREE_LEN + class * 8u64, rt_load_u64(s, SCHED_FREE_LEN + class * 8u64) - 1u64)
         free
     } else {
-        task_stack_map(STACK_TASK_BYTES)
+        task_stack_map(bytes)
     }
     if ctl == 0u64 { return 0u64 }
     task_stack_start(ctl, code, env, pay)
@@ -528,11 +726,12 @@ priv fn stack_sched_run_one(s: u64) -> bool {
         let live = rt_load_u64(ctl, STK_LIVE)
         let id = rt_load_u64(ctl, STK_ID)
         rt_store_u64(ctl, STK_ID, 0u64)
-        let kept = rt_load_u64(s, SCHED_FREE_LEN)
+        let class = stack_class(task_stack_bytes(ctl))
+        let kept = if class < STACK_CLASSES { rt_load_u64(s, SCHED_FREE_LEN + class * 8u64) } else { STACK_SCHED_FREE_MAX }
         if kept < STACK_SCHED_FREE_MAX {
-            rt_store_u64(ctl, STK_NEXT, rt_load_u64(s, SCHED_FREE))
-            rt_store_u64(s, SCHED_FREE, ctl)
-            rt_store_u64(s, SCHED_FREE_LEN, kept + 1u64)
+            rt_store_u64(ctl, STK_NEXT, rt_load_u64(s, SCHED_FREE + class * 8u64))
+            rt_store_u64(s, SCHED_FREE + class * 8u64, ctl)
+            rt_store_u64(s, SCHED_FREE_LEN + class * 8u64, kept + 1u64)
         } else {
             task_stack_free(ctl)
         }
@@ -594,6 +793,17 @@ priv fn stack_sched_step(s: u64, deadline: u64) {
     atomic_store_at<u32>(s + SCHED_SLEEPING, 0u32, std.sync.Ordering.SeqCst)
 }
 
+/// The unwind cleanup of a [[stack_on_carrier]] call a trap unwound out of: the task `cur` is this
+/// thread's current task again, and its call mark is cleared.
+priv fn stack_on_carrier_unwound(s: u64, cur: u64) {
+    rt_store_u64(s, SCHED_CURRENT, cur)
+    task_stack_call_reset(cur)
+}
+
+/// [[stack_sched_step]] from a wait on the root (or inside a [[stack_on_carrier]] call), through
+/// [[stack_on_carrier]], where it runs in place: no task stack reaches the scheduler's own turn.
+priv fn stack_sched_root_step(s: u64, deadline: u64) { stack_on_carrier({ => stack_sched_step(s, deadline) }) }
+
 /// The futex park of `std.rt.park_u32` and `std.rt.park_u32_timeout` on a thread that has tasks:
 /// returns `false` when it does not apply (no task on this thread), so the caller parks the thread
 /// itself. A task parks until a wake on `addr`, `addr` no longer holding `expected`, or the
@@ -614,7 +824,7 @@ pub fn stack_sched_park(addr: u64, expected: u32, deadline: u64) -> bool {
     if cur != 0u64 {
         stack_sched_block(s, cur, addr, expected.to_u64(), deadline)
     } else {
-        stack_sched_step(s, deadline)
+        stack_sched_root_step(s, deadline)
         stack_interest_sub(s, addr)
     }
     true
@@ -658,7 +868,7 @@ pub fn stack_sched_yield() {
         stack_sched_push(s, cur)
         task_stack_suspend(cur)
     } else if stack_sched_busy(s) {
-        stack_sched_step(s, std.u64.MAX)
+        stack_sched_root_step(s, std.u64.MAX)
     }
 }
 
@@ -679,7 +889,7 @@ pub fn stack_sched_wait(key: u64, done: || -> bool) {
             stack_sched_block(s, cur, key, PARK_KEYED, std.u64.MAX)
         } else {
             stack_sched_check(stack_sched_busy(s) || tasks != 0u64)
-            stack_sched_step(s, std.u64.MAX)
+            stack_sched_root_step(s, std.u64.MAX)
             stack_interest_sub(s, key)
         }
     }

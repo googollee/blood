@@ -1,0 +1,515 @@
+/// The call graph a stack bound walks, read from a linked program's BIR units, and the fork jobs
+/// it bounds.
+///
+/// Direct calls are edges. A closure call is resolved by following closure values: a
+/// `MakeFn`/`MakeStackFn` literal, a copy, a whole-slot load or store, a call argument (into the
+/// callee's parameter) and a capture (into the closure's leading parameters). The flow is
+/// context-insensitive, so a closure parameter stands for every literal that reaches it anywhere
+/// in the program. A closure call the flow cannot resolve, and a call through a function pointer,
+/// is `Indirect`; a C call is `Foreign`. The jobs are the closures reaching the `job` parameter of
+/// [[STACK_FORK_FN]], whose own call of `job` (running it inline when no stack can be had) is not
+/// an edge: a fork job runs on a stack of its own. Nor is [[STACK_CARRIER_FN]]'s call of `work`:
+/// on a task stack it runs on the carrier's stack.
+namespace blood.link;
+
+/// The fork boundary: `std.rt.stack_sched_fork(live, job)`.
+pub const STACK_FORK_FN: str = "std.rt.stack_sched_fork"
+/// The index of [[STACK_FORK_FN]]'s `job` parameter.
+priv const STACK_FORK_JOB_PARAM: u64 = 1u64
+/// The carrier boundary: `std.rt.stack_on_carrier(work)`.
+pub const STACK_CARRIER_FN: str = "std.rt.stack_on_carrier"
+/// The index of [[STACK_CARRIER_FN]]'s `work` parameter.
+priv const STACK_CARRIER_WORK_PARAM: u64 = 0u64
+
+/// The program's call graph for stack bounds, one node per unit in input order.
+pub struct StackGraph {
+    pub nodes: Vec<StackNode>
+    /// Each node's symbol hash (its `a` word is what [[compiler.fn_symbol_hash_word]] reads back
+    /// from its LLVM name), or all zero for a unit with no symbol.
+    pub sym: Vec<compiler.SymbolHash>
+    /// The fork jobs, by node index.
+    pub jobs: Vec<u64>
+}
+
+/// Where a closure value came from, within one function.
+@derive(Copy)
+priv enum StackSrc {
+    Unknown
+    Param { at: u64 }
+    Literal { unit: u64 }
+}
+
+/// A call or closure literal whose arguments may carry closures into `to`'s parameters.
+priv struct StackFlow {
+    to: u64
+    args: Vec<StackSrc>
+}
+
+/// What one function's body does, as the graph needs it.
+priv struct StackBody {
+    calls: Vec<StackFlow> = []
+    captures: Vec<StackFlow> = []
+    closure_calls: Vec<StackSrc> = []
+    foreign: Vec<(str, Option<u64>)> = []
+    unlinked: bool = false
+}
+
+/// Reads the call graph and the fork jobs from `units`.
+pub fn stack_graph(units: [LinkUnit], target: str) -> StackGraph {
+    let on = compiler.target_from_triple(target)
+    let n = units.len()
+    let at: Map<blood.Hash, u64> = Map.new()
+    for i in 0..n { at.insert(units[i].id, i) }
+    let sym: Vec<compiler.SymbolHash> = Vec.with_capacity(n)
+    let by_word: Map<u64, u64> = Map.new()
+    let fork_fn = STACK_NO_NEXT
+    let fork_word = compiler.symbol_hash(compiler.public_symbol(STACK_FORK_FN)).a
+    let carrier_fn = STACK_NO_NEXT
+    let carrier_word = compiler.symbol_hash(compiler.public_symbol(STACK_CARRIER_FN)).a
+    for i in 0..n {
+        let h: compiler.SymbolHash = match units[i].symbol {
+            .Some(name) => compiler.symbol_hash(name)
+            .None => STACK_NO_SYM
+        }
+        let w = h.a
+        if w != 0u64 { by_word.insert(w, i) }
+        if w == fork_word { fork_fn = i }
+        if w == carrier_word { carrier_fn = i }
+        sym.push(h)
+    }
+    let bodies: Vec<StackBody> = Vec.with_capacity(n)
+    for i in 0..n { bodies.push(stack_body_of(units[i], at, on)) }
+    // Closure literals reaching each function's parameters, to a fixed point.
+    let reach: Vec<Map<u64, Set<u64>>> = Vec.with_capacity(n)
+    for _ in 0..n { reach.push(Map.new()) }
+    loop {
+        let grew = false
+        for v in 0..n {
+            for flow in stack_flows(bodies[v]) {
+                for j in 0..flow.args.len() {
+                    let add = stack_src_units(flow.args[j], reach[v])
+                    if add.len() == 0u64 { continue }
+                    let cur: Set<u64> = reach[flow.to].get_cloned(j) ?? Set.new()
+                    for u in add { if cur.insert(u) { grew = true } }
+                    reach[flow.to].insert(j, cur)
+                }
+            }
+        }
+        if !grew { break }
+    }
+    // A C call with an `@bound(N)` is a call of a leaf whose frame is `N`, one per symbol and bound.
+    let externs: Map<str, u64> = Map.new()
+    let extern_nodes: Vec<StackNode> = []
+    for v in 0..n {
+        for f in bodies[v].foreign {
+            if f.1 is .Some(bytes) {
+                let key = "${f.0} $bytes"
+                if externs.get_cloned_str(key) is .None {
+                    externs.insert(key, n + extern_nodes.len())
+                    extern_nodes.push(StackNode { name: "extern ${f.0}", frame: .Some(bytes) })
+                }
+            }
+        }
+    }
+    let nodes: Vec<StackNode> = Vec.with_capacity(n + extern_nodes.len())
+    for v in 0..n {
+        let edges: Vec<StackEdge> = []
+        for flow in bodies[v].calls { edges.push(StackEdge.Call { to: flow.to }) }
+        for src in bodies[v].closure_calls {
+            if v == fork_fn && src is StackSrc.Param { at } && at == STACK_FORK_JOB_PARAM { continue }
+            if v == carrier_fn && src is StackSrc.Param { at } && at == STACK_CARRIER_WORK_PARAM { continue }
+            let targets = stack_src_units(src, reach[v])
+            if targets.len() == 0u64 { edges.push(StackEdge.Indirect); continue }
+            for t in targets { edges.push(StackEdge.Call { to: t }) }
+        }
+        for f in bodies[v].foreign {
+            match f.1 {
+                .Some(bytes) => edges.push(StackEdge.Call { to: externs.get_cloned_str("${f.0} $bytes") ?? STACK_NO_NEXT })
+                .None => edges.push(StackEdge.Foreign { what: f.0.clone() })
+            }
+        }
+        if bodies[v].unlinked { edges.push(StackEdge.Foreign { what: "a callee outside the program" }) }
+        nodes.push(StackNode { name: stack_unit_name(units, v, by_word), edges })
+    }
+    for e in extern_nodes { nodes.push(e.clone()); sym.push(STACK_NO_SYM) }
+    let jobs: Vec<u64> = []
+    if fork_fn != STACK_NO_NEXT {
+        if reach[fork_fn].get_cloned(STACK_FORK_JOB_PARAM) is .Some(set) {
+            for u in set.items_view() { jobs.push(u) }
+        }
+    }
+    StackGraph { nodes, sym, jobs }
+}
+
+/// The literals `src` stands for: its own, or those reaching the parameter it reads.
+priv fn stack_src_units(src: StackSrc, reach: Map<u64, Set<u64>>) -> Vec<u64> {
+    match src {
+        StackSrc.Unknown => []
+        StackSrc.Literal { unit } => [unit]
+        StackSrc.Param { at } => {
+            let out: Vec<u64> = []
+            if reach.get_cloned(at) is .Some(set) { for u in set.items_view() { out.push(u) } }
+            out
+        }
+    }
+}
+
+/// Every flow of `body`: its calls, and its closure literals carrying captures into the
+/// closure's leading parameters (building a closure does not call it, so these are no edges).
+priv fn stack_flows(body: StackBody) -> Vec<StackFlow> {
+    let out: Vec<StackFlow> = []
+    for c in body.calls { out.push(StackFlow { to: c.to, args: stack_srcs_copy(c.args) }) }
+    for c in body.captures { out.push(StackFlow { to: c.to, args: stack_srcs_copy(c.args) }) }
+    out
+}
+
+priv fn stack_srcs_copy(xs: Vec<StackSrc>) -> Vec<StackSrc> {
+    let out: Vec<StackSrc> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(stack_src_copy(x)) }
+    out
+}
+
+/// One unit's calls, closure calls, C calls and closure flows; a body that cannot be decoded
+/// counts as calling outside the program.
+priv fn stack_body_of(lu: LinkUnit, at: Map<blood.Hash, u64>, on: Option<compiler.LlvmTarget>) -> StackBody {
+    let decoded: Option<compiler.BirFunction> = try decode_unit_body(lu)
+    let .Some(f) = decoded else { return StackBody { unlinked: true } }
+    // Only what runs on the target: the blocks left once `target_os()` folds, as emit cuts them.
+    let live: Option<Vec<bool>> = match on {
+        .Some(t) => compiler.target_live_blocks(f, lu.unit.types, t)
+        .None => .None
+    }
+    let tag: u64 = match on { .Some(t) => compiler.target_os_tag(t).to_u64(), .None => 64u64 }
+    let out = StackBody {}
+    let regs: Map<u32, StackSrc> = Map.new()
+    let slots: Map<u32, StackSrc> = Map.new()
+    for i in 0..f.params.len() { slots.insert(f.params[i].slot, StackSrc.Param { at: i }) }
+    // Values first, over the whole body, so a use in an earlier block still sees its source.
+    for bi in 0..f.blocks.len() {
+        if live is .Some(mask) && !mask[bi] { continue }
+        let b = f.blocks[bi]
+        for inst in b.insts {
+            match inst.op {
+                compiler.BirOp.MakeFn { dst, code, .. } | compiler.BirOp.MakeStackFn { dst, code, .. } => {
+                    stack_src_set(mut regs, dst, stack_ref_src(lu, at, code))
+                }
+                compiler.BirOp.Copy { dst, src } => stack_src_set(mut regs, dst, stack_src_get(regs, src))
+                compiler.BirOp.TakeSlot { dst, slot } => stack_src_set(mut regs, dst, stack_src_get(slots, slot))
+                compiler.BirOp.LoadPlace { dst, place } | compiler.BirOp.LendPlace { dst, place } => {
+                    if place.projections.len() == 0u64 { stack_src_set(mut regs, dst, stack_src_get(slots, place.root)) }
+                }
+                compiler.BirOp.StorePlace { place, src } => {
+                    if place.projections.len() == 0u64 { stack_src_set(mut slots, place.root, stack_src_get(regs, src)) }
+                }
+                _ => ()
+            }
+        }
+    }
+    for bi in 0..f.blocks.len() {
+        if live is .Some(mask) && !mask[bi] { continue }
+        let b = f.blocks[bi]
+        for inst in b.insts {
+            match inst.op {
+                compiler.BirOp.Call { callee, args, .. } => {
+                    let .Some(to) = stack_ref_unit(lu, at, callee) else { out.unlinked = true; continue }
+                    out.calls.push(StackFlow { to, args: stack_args(args, regs, slots) })
+                }
+                compiler.BirOp.MakeFn { code, captures, .. } => {
+                    let .Some(to) = stack_ref_unit(lu, at, code) else { continue }
+                    let args: Vec<StackSrc> = Vec.with_capacity(captures.len())
+                    for r in captures { args.push(stack_src_get(regs, r)) }
+                    out.captures.push(StackFlow { to, args })
+                }
+                compiler.BirOp.MakeStackFn { code, captures, .. } => {
+                    let .Some(to) = stack_ref_unit(lu, at, code) else { continue }
+                    out.captures.push(StackFlow { to, args: stack_args(captures, regs, slots) })
+                }
+                compiler.BirOp.CallFn { callee, .. } => out.closure_calls.push(stack_src_get(regs, callee))
+                compiler.BirOp.CCall { sig, .. } => {
+                    // A `@target` C symbol absent on this target is never called here.
+                    if tag < 8u64 && ((sig.target_mask.to_u64() >> tag) & 1u64) == 0u64 { continue }
+                    // `@c_symbol` takes a C function's address and calls nothing.
+                    if sig.kind is compiler.FfiKind.Address { continue }
+                    // Only a sanitizer image calls a `@sanitizer_hook`; sanitizer builds are not bounded yet.
+                    if sig.sanitizer_hook { continue }
+                    out.foreign.push((sig.symbol.clone(), sig.stack_bound))
+                }
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+/// The unit index `lu`'s reference row `row` names, if it is a unit of the program.
+priv fn stack_ref_unit(lu: LinkUnit, at: Map<blood.Hash, u64>, row: u32) -> Option<u64> {
+    if row.to_u64() >= lu.refs.len() { return .None }
+    let .Some(h) = lu.refs[row.to_u64()] else { return .None }
+    at.get_cloned(h)
+}
+
+priv fn stack_ref_src(lu: LinkUnit, at: Map<blood.Hash, u64>, row: u32) -> StackSrc {
+    match stack_ref_unit(lu, at, row) { .Some(unit) => StackSrc.Literal { unit }, .None => StackSrc.Unknown }
+}
+
+priv fn stack_args(args: Vec<compiler.BirCallArg>, regs: Map<u32, StackSrc>, slots: Map<u32, StackSrc>) -> Vec<StackSrc> {
+    let out: Vec<StackSrc> = Vec.with_capacity(args.len())
+    for a in args {
+        out.push(match a {
+            compiler.BirCallArg.ByValue { reg, .. } => stack_src_get(regs, reg)
+            compiler.BirCallArg.ByPlace { place, .. } => if place.projections.len() == 0u64 { stack_src_get(slots, place.root) } else { StackSrc.Unknown }
+        })
+    }
+    out
+}
+
+priv fn stack_src_get(m: Map<u32, StackSrc>, k: u32) -> StackSrc {
+    match m.get_view(k) {
+        .Some(s) => stack_src_copy(s)
+        .None => StackSrc.Unknown
+    }
+}
+
+/// Records `s` for `k`; a second, different source makes it `Unknown`.
+priv fn stack_src_set(mut m: Map<u32, StackSrc>, k: u32, s: StackSrc) {
+    let joined = match m.get_view(k) {
+        .None => s
+        .Some(old) => if stack_src_eq(old, s) { s } else { StackSrc.Unknown }
+    }
+    m.insert(k, joined)
+}
+
+priv fn stack_src_eq(a: StackSrc, b: StackSrc) -> bool {
+    match (a, b) {
+        (StackSrc.Unknown, StackSrc.Unknown) => true
+        (StackSrc.Param { at: x }, StackSrc.Param { at: y }) => x == y
+        (StackSrc.Literal { unit: x }, StackSrc.Literal { unit: y }) => x == y
+        _ => false
+    }
+}
+
+priv fn stack_src_copy(s: StackSrc) -> StackSrc {
+    match s {
+        StackSrc.Unknown => StackSrc.Unknown
+        StackSrc.Param { at } => StackSrc.Param { at }
+        StackSrc.Literal { unit } => StackSrc.Literal { unit }
+    }
+}
+
+/// A readable name for unit `i`: its qualified name, or a lifted closure's parent and ordinal.
+priv fn stack_unit_name(units: [LinkUnit], i: u64, by_word: Map<u64, u64>) -> str {
+    match units[i].symbol {
+        .Some(compiler.SymbolName.Public { qualified, .. }) => qualified.clone()
+        .Some(compiler.SymbolName.Private { name, .. }) => name.clone()
+        .Some(compiler.SymbolName.Lifted { parent, ordinal, .. }) => {
+            let pname = match by_word.get_cloned(parent.a) {
+                .Some(p) if p != i => stack_unit_name(units, p, by_word)
+                _ => "?"
+            }
+            "$pname closure #$ordinal"
+        }
+        .Some(compiler.SymbolName.Entry { mode, .. }) => "entry $mode"
+        .None => "unit #$i"
+    }
+}
+
+/// The most nodes of a chain [[stack_report]] prints.
+priv const STACK_REPORT_PATH_MAX: u64 = 40u64
+/// The most causes of each kind [[stack_report]] lists for one job.
+priv const STACK_REPORT_CAUSES_MAX: u64 = 100u64
+
+/// No symbol: the hash a [[StackGraph]] node without one carries.
+pub const STACK_NO_SYM: compiler.SymbolHash = compiler.SymbolHash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 }
+
+/// `g`'s nodes with the frame LLVM reported for each (`frames` maps a symbol hash word to it), and
+/// how many had one; a node with none counts as empty.
+priv fn stack_sized_nodes(g: StackGraph, frames: Map<u64, u64>) -> (Vec<StackNode>, u64) {
+    let nodes = g.nodes.clone()
+    let sized: u64 = 0u64
+    for i in 0..nodes.len() {
+        if g.sym[i].a != 0u64 && frames.get_cloned(g.sym[i].a) is .Some(f) {
+            nodes[i].frame = .Some(f)
+            sized += 1u64
+        }
+    }
+    (nodes, sized)
+}
+
+/// The bound of each fork job that has one, by the job's symbol hash: what the link's stack bound
+/// table holds (`frames` as [[stack_report]] takes it).
+pub fn stack_job_bounds(g: StackGraph, frames: Map<u64, u64>) -> Vec<(compiler.SymbolHash, u64)> {
+    let (nodes, _) = stack_sized_nodes(g, frames)
+    let b = stack_bounds(nodes.view_of())
+    let out: Vec<(compiler.SymbolHash, u64)> = []
+    for j in g.jobs {
+        if b.why[j] is StackWhy.Bounded && g.sym[j].a != 0u64 { out.push((g.sym[j], b.bytes[j])) }
+    }
+    out
+}
+
+/// The report `BLOOD_STACK_BOUNDS=report` prints: each fork job's bound and the chain it comes
+/// through, or why it has none and the chain to the cause. `frames` maps a symbol hash word to
+/// the frame LLVM reported for it; a node with none counts as empty and is tallied as unsized.
+pub fn stack_report(g: StackGraph, frames: Map<u64, u64>) -> str {
+    let (nodes, sized) = stack_sized_nodes(g, frames)
+    let b = stack_bounds(nodes.view_of())
+    let out = "stack bounds: ${g.jobs.len()} fork jobs, ${nodes.len()} functions, $sized with a reported frame\n"
+    let order: Vec<(str, u64)> = []
+    for j in g.jobs { order.push((stack_short_name(nodes[j].name), j)) }
+    order.sort()
+    for (name, j) in order {
+        let path = stack_bound_path(b, j)
+        let floor = "at least ${b.partial[j]} B leaving these out"
+        match b.why[j] {
+            StackWhy.Bounded => out.push("  $name: ${b.bytes[j]} B${stack_unsized_note(b.unsized[j])}\n")
+            StackWhy.Cycle => out.push("  $name: no bound ($floor), it reaches a cycle\n")
+            StackWhy.Indirect => out.push("  $name: no bound ($floor), it reaches an unresolved closure or function pointer call\n")
+            StackWhy.Foreign { what } => out.push("  $name: no bound ($floor), it reaches C code: $what\n")
+        }
+        if !(b.why[j] is StackWhy.Bounded) { out.push(stack_causes(nodes.view_of(), b, j)) }
+        out.push("    ")
+        for k in 0..path.len() {
+            if k == STACK_REPORT_PATH_MAX { out.push(" -> ... (${path.len() - k} more)"); break }
+            if k > 0u64 { out.push(" -> ") }
+            let p = path[k]
+            out.push(stack_short_name(nodes[p].name))
+            if nodes[p].frame is .Some(f) { out.push(" [$f]") }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn stack_unsized_note(n: u64) -> str {
+    if n == 0u64 { "" } else { ", counting $n function(s) with no reported frame as empty" }
+}
+
+/// `name` with each `#<hash>` cut to its first 8 hex digits, for the report.
+priv fn stack_short_name(name: str) -> str {
+    let out = ""
+    let from: u64 = 0u64
+    let i: u64 = 0u64
+    while i < name.len() {
+        if name.byte(i) != 35u8 { i += 1u64; continue }
+        i += 1u64
+        let start = i
+        while i < name.len() && stack_is_hex(name.byte(i)) { i += 1u64 }
+        if i - start > 8u64 {
+            out.push(name[from..start + 8u64])
+            from = i
+        }
+    }
+    out.push(name[from..name.len()])
+    out
+}
+
+priv fn stack_is_hex(c: u8) -> bool { (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) }
+
+/// Everything without a bound that `job` reaches: each C call with no `@bound` (with one function
+/// calling it and the shortest chain from `job` to that function), the functions holding an
+/// unresolved closure or function pointer call, and each cycle ([[stack_cycles]]).
+priv fn stack_causes(nodes: [StackNode], b: StackBounds, job: u64) -> str {
+    let seen: Set<u64> = Set.new()
+    let todo: Vec<u64> = [job]
+    let _ = seen.insert(job)
+    // Breadth first, so the chain to each node through `parent` is a shortest one.
+    let parent: Map<u64, u64> = Map.new()
+    let head: u64 = 0u64
+    let foreign: Map<str, u64> = Map.new()
+    let foreign_order: Vec<str> = []
+    let indirect: Vec<u64> = []
+    let cyclic: Vec<u64> = []
+    while head < todo.len() {
+        let v = todo[head]
+        head += 1u64
+        if b.cyclic[v] { cyclic.push(v) }
+        let indirect_here = false
+        for e in nodes[v].edges {
+            match e {
+                StackEdge.Call { to } => {
+                    if to >= nodes.len() { indirect_here = true } else if seen.insert(to) { parent.insert(to, v); todo.push(to) }
+                }
+                StackEdge.Indirect => { indirect_here = true }
+                StackEdge.Foreign { what } => {
+                    if foreign.get_cloned_str(what) is .None { foreign.insert(what.clone(), v); foreign_order.push(what.clone()) }
+                }
+            }
+        }
+        if indirect_here { indirect.push(v) }
+    }
+    foreign_order.sort()
+    let out = ""
+    let k: u64 = 0u64
+    for what in foreign_order {
+        if k == STACK_REPORT_CAUSES_MAX { out.push("    ... ${foreign_order.len() - k} more C calls\n"); break }
+        let from = foreign.get_cloned_str(what) ?? 0u64
+        out.push("    C code `$what`, called from ${stack_short_name(nodes[from].name)}\n      via ${stack_chain_text(nodes, parent, from)}\n")
+        k += 1u64
+    }
+    out.push(stack_cause_names(nodes, indirect, "an unresolved closure or function pointer call in"))
+    out.push(stack_cycles(nodes, b, cyclic, parent))
+    out
+}
+
+priv fn stack_cause_names(nodes: [StackNode], at: Vec<u64>, what: str) -> str {
+    let names: Vec<str> = []
+    for v in at { names.push(stack_short_name(nodes[v].name)) }
+    names.sort()
+    let out = ""
+    for k in 0..names.len() {
+        if k == STACK_REPORT_CAUSES_MAX { out.push("    ... ${names.len() - k} more like this\n"); break }
+        out.push("    $what ${names[k]}\n")
+    }
+    out
+}
+
+/// Each cycle `cyclic` (in first-reached order) touches, once: its size, the member reached first
+/// and the shortest chain from the job to it, and its members.
+/// The shortest chain from the job to `at`, through the breadth-first `parent` links of
+/// [[stack_causes]], as `job -> ... -> at`.
+priv fn stack_chain_text(nodes: [StackNode], parent: Map<u64, u64>, at: u64) -> str {
+    let chain: Vec<u64> = [at]
+    let cur = at
+    loop {
+        let .Some(p) = parent.get_cloned(cur) else { break }
+        chain.push(p)
+        cur = p
+    }
+    let out = ""
+    let k = chain.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push(stack_short_name(nodes[chain[k]].name))
+        if k > 0u64 { out.push(" -> ") }
+    }
+    out
+}
+
+priv fn stack_cycles(nodes: [StackNode], b: StackBounds, cyclic: Vec<u64>, parent: Map<u64, u64>) -> str {
+    let members: Map<u64, Vec<u64>> = Map.new()
+    let order: Vec<u64> = []
+    for v in cyclic {
+        let c = b.comp[v]
+        let cur: Vec<u64> = match members.get_cloned(c) {
+            .Some(prev) => prev
+            .None => { order.push(c); [] }
+        }
+        cur.push(v)
+        members.insert(c, cur)
+    }
+    let out = ""
+    for c in order {
+        let ms: Vec<u64> = members.get_cloned(c) ?? []
+        let entry = ms[0]
+        out.push("    a cycle of ${ms.len()} function(s) entered at ${stack_short_name(nodes[entry].name)}\n      via ${stack_chain_text(nodes, parent, entry)}\n      members:")
+        let names: Vec<str> = []
+        for m in ms { names.push(stack_short_name(nodes[m].name)) }
+        names.sort()
+        for i in 0..names.len() {
+            if i == STACK_REPORT_CAUSES_MAX { out.push(" ... ${names.len() - i} more"); break }
+            out.push(" ${names[i]}")
+        }
+        out.push("\n")
+    }
+    out
+}

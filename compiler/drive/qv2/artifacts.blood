@@ -873,6 +873,17 @@ priv fn qv2_binary_archived(
         Option.Some { value: (sp, report) } => (Option<str>.Some { value: sp }, report)
         Option.None => (Option<str>.None, blood.emit.emit_pgo_report_empty())
     }
+    // `BLOOD_STACK_BOUNDS`: the call graph is read before emit takes `prog`, and bounded once the
+    // objects (and the frame sizes beside them) are in.
+    let .Some(bounds_mode) = blood.emit.emit_stack_bounds_mode() else {
+        fail HostRefusal { text: "${blood.link.STACK_BOUNDS_ENV} must be 0, 1 or report" }
+    }
+    let bounds_target = prog.target.clone()
+    let stack_graph: Option<blood.link.StackGraph> = if !(bounds_mode is blood.link.StackBoundsMode.Off) {
+        let units: Vec<blood.link.LinkUnit> = Vec.with_capacity(prog.units.len())
+        for u in prog.units { units.push(u.unit.clone()) }
+        .Some(blood.link.stack_graph(units.view_of(), prog.target))
+    } else { .None }
     let (staged_archive, archive_stage_dir) = k2_std_archive_stage(move std_archive)
     defer {
         if archive_stage_dir is Option.Some { value } { let _ = try std.os.remove_all(value) }
@@ -893,6 +904,33 @@ priv fn qv2_binary_archived(
     if result.std_archive is Option.Some(ap) { link_objs.push(ap.clone()) }
     for obj in link_objs {
         if !blood.emit.obj_receipt_regular(obj) { fail HostRefusal { text: "object changed under the build: $obj" } }
+    }
+    if stack_graph is .Some(graph) {
+        let frames = Map.new<u64, u64>()
+        let read: u64 = 0u64
+        for obj in link_objs { if blood.emit.emit_read_obj_frames(obj, mut frames) { read += 1u64 } }
+        if bounds_mode is blood.link.StackBoundsMode.Report {
+            let text = "stack report: ${link_objs.len()} objects (${result.compiled} compiled), $read with frame sizes\n${blood.link.stack_report(graph, frames)}"
+            provide { std.sys.Host } { std.sys.Stdio.write_err_bytes(text) ?? () }
+        }
+        // The bounds hold for the code these objects carry: an LTO link or a sanitizer changes
+        // the frames, and only a target with a real stack switch has task stacks to size.
+        let switched = compiler.target_from_triple(bounds_target) is .Some(t) && compiler.stack_switch_supported(t)
+        let plain = blood.drive_core.link_knobs_of_flags(cc.flags, false).lto is blood.drive_core.LtoMode.Off && sanitizer is compiler.Sanitizer.None
+        let bounds = blood.link.stack_job_bounds(graph, frames)
+        if !switched || !plain {
+            std.os.eprint("stack bounds: not linked (${if !switched { "no task stacks on this target" } else { "an LTO or sanitizer build" }}); every fork job keeps the default stack\n") ?? ()
+        } else if bounds.len() > 0 {
+            let cfg = blood.emit.EmitConfig { purpose, emitter: emitter.clone(), cc: cc.clone(), cc_path: cc_path.clone(), host_cache: Option<str>.None }
+            let (sp, _) = try { blood.emit.stack_bounds_object(bounds_target, bounds.view_of(), cfg, dir)? } catch {
+                why => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(why, root.name), .Compact) }
+            }
+            if !blood.emit.obj_receipt_regular(sp) { fail HostRefusal { text: "object changed under the build: $sp" } }
+            link_objs.push(move sp)
+        }
+        if bounds_mode is blood.link.StackBoundsMode.Report && switched && plain {
+            std.os.eprint("stack bounds: ${bounds.len()} of ${graph.jobs.len()} fork job(s) sized by their bound\n") ?? ()
+        }
     }
     // Emit one aggregated PGO staleness summary to stderr per build (including warm all-hit
     // builds and the stage-id object compile) strictly before linking; stdout stays untouched for

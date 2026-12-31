@@ -1,8 +1,8 @@
 /// `StackTasks`: every fork a job on its own task stack, the jobs spread over carrier threads
-/// ([[std.rt.stack_sched_spawn]]).
+/// ([[std.rt.stack_sched_fork]]).
 namespace std.tasks;
 
-/// Stackful tasks: each fork runs on a stack of its own ([[std.rt.STACK_TASK_BYTES]]). A thread's
+/// Stackful tasks: each fork runs on a stack of its own ([[std.rt.stack_job_bytes]]). A thread's
 /// forks go in turn to itself and to `width() - 1` carrier threads started with the first fork, and
 /// a job stays on the thread it starts on. A task gives its thread up when it waits (a join, a scope
 /// exit, a `Channel`, a `Mutex`, `sleep` and anything else that parks through `std.rt.park_u32`) or
@@ -44,10 +44,8 @@ priv fn stack_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     }
     let _ = cell_add(frame.live, 1u64, std.sync.Ordering.AcqRel)
     let live_addr = cell_addr(frame.live)
-    let (code, env, pay) = job_parts(job)
-    let id = std.rt.stack_sched_spawn(live_addr, code, env, pay)
+    let id = std.rt.stack_sched_fork(live_addr, job)
     if id != 0u64 { return id }
-    job()
     det_release(live_addr)
     std.rt.alloc_unique_id()
 }

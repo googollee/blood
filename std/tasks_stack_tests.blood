@@ -425,3 +425,49 @@ test "StackTasks: a thread blocked in the kernel gets a task's wake" {
     ch.release()
     assert got == 2u64 * width - 2u64
 }
+
+/// Whether `fp` lies on the task stack at `ctl`.
+priv fn stack_on_task(ctl: u64, fp: u64) -> bool { fp >= std.rt.task_stack_low(ctl) && fp < ctl }
+
+test "StackTasks: stack_on_carrier runs work off the task stack, nested calls in place, and the task goes on" {
+    if !stack_tasks_real() { return () }
+    let runs = ScopeCell { cell: 0u64 }
+    let off = ScopeCell { cell: 0u64 }
+    let runs_at = cell_addr(runs)
+    let off_at = cell_addr(off)
+    let back: u64 = provide { Tasks = StackTasks } {
+        scope {
+            let t = fork {
+                let ctl = std.rt.stack_sched_current()
+                std.rt.stack_on_carrier({ =>
+                    let _ = std.rt.atomic_fetch_add_at<u64>(runs_at, 1u64, .AcqRel)
+                    let fp = std.rt.frame_address()
+                    if fp == 0u64 || !stack_on_task(ctl, fp) { let _ = std.rt.atomic_fetch_add_at<u64>(off_at, 1u64, .AcqRel) }
+                    std.rt.stack_on_carrier({ =>
+                        let _ = std.rt.atomic_fetch_add_at<u64>(runs_at, 1u64, .AcqRel)
+                        let inner = std.rt.frame_address()
+                        if inner == 0u64 || !stack_on_task(ctl, inner) { let _ = std.rt.atomic_fetch_add_at<u64>(off_at, 1u64, .AcqRel) }
+                    })
+                })
+                std.rt.stack_sched_yield()
+                let fp = std.rt.frame_address()
+                if fp == 0u64 || stack_on_task(ctl, fp) { 1u64 } else { 0u64 }
+            }
+            t.join_ok()
+        }
+    }
+    assert back == 1u64
+    assert cell_load(runs, .Acquire) == 2u64
+    assert cell_load(off, .Acquire) == 2u64
+}
+
+test "StackTasks: a mapped stack reports its size, and a job the link left unbounded gets the default" {
+    if !stack_tasks_real() { return () }
+    let ctl = std.rt.task_stack_map(std.rt.STACK_CLASS_MIN)
+    assert ctl != 0u64
+    assert std.rt.task_stack_bytes(ctl) == std.rt.STACK_CLASS_MIN
+    std.rt.task_stack_free(ctl)
+    // A test binary links no stack bound table, so every job runs on the default stack.
+    assert std.rt.stack_job_bytes(0u64, 0u64) == std.rt.STACK_TASK_BYTES
+    assert std.rt.stack_job_bytes(12345u64, 64u64) == std.rt.STACK_TASK_BYTES
+}

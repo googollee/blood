@@ -222,7 +222,7 @@ priv fn mutex_lock_impl(state_a: u64, owner_a: u64, id_a: u64, suspendable: bool
         }
         return ()
     }
-    mutex_lock_slow_inner(state_a, owner_a, cur, true, suspendable);
+    mutex_lock_slow_inner(MutexParkHinted {}, state_a, owner_a, cur, suspendable);
     if ld_ts != 0u64 {
         let key = if id_a != 0u64 { std.rt.lockdep_read_id_key(id_a) } else { state_a };
         if key != 0u64 { std.rt.lockdep_after_acquire(ld_ts, key, std.dbg_site()) }
@@ -249,12 +249,54 @@ pub fn std.rt.mutex_lock_no_hint_at(state_a: u64, owner_a: u64) {
         if ld_ts != 0u64 { std.rt.lockdep_after_acquire(ld_ts, state_a, std.dbg_site()) }
         return ()
     }
-    mutex_lock_slow_inner(state_a, owner_a, cur, false, false);
+    mutex_lock_slow_inner(MutexParkPlain {}, state_a, owner_a, cur, false);
     if ld_ts != 0u64 { std.rt.lockdep_after_acquire(ld_ts, state_a, std.dbg_site()) }
 }
 
+/// How [[mutex_lock_slow_inner]] waits once `state_a` is `MUTEX_LOCKED_CONTENDED`. Each strategy is its
+/// own instance, so the plain one ([[std.rt.mutex_lock_no_hint_at]], run inside the pool) has no
+/// call into the pool at all and the static stack graph does not route pool code back through it.
+priv trait MutexPark {
+    fn park(p: Self, state_a: u64);
+}
+
+/// Parks with no pool interaction.
+@derive(Copy)
+priv struct MutexParkPlain {}
+
+impl MutexPark for MutexParkPlain {
+    @inline
+    fn park(_p: Self, state_a: u64) {
+        std.rt.park_u32(state_a, MUTEX_LOCKED_CONTENDED);
+    }
+}
+
+/// Gives the runnable token back around the park ([[std.rt.enter_blocking]]) and slices it while no
+/// rescue thread is confirmed running.
+@derive(Copy)
+priv struct MutexParkHinted {}
+
+impl MutexPark for MutexParkHinted {
+    fn park(_p: Self, state_a: u64) {
+        let tok = std.rt.enter_blocking(.ContendedMutex);
+        // Sliced whenever no rescue thread is confirmed running (not only while a recovery
+        // flag is already up): an abort that arms a replacement after this park began wakes
+        // only the rescue thread, so the next slice's handoff must make it instead.
+        let retry_ns = std.rt.pool_host_wait_slice_ns();
+        if retry_ns == 0 {
+            std.rt.park_u32(state_a, MUTEX_LOCKED_CONTENDED);
+        } else {
+            std.rt.park_u32_timeout(state_a, MUTEX_LOCKED_CONTENDED, retry_ns);
+            if std.rt.atomic_load_at<u32>(state_a, Ordering.Acquire) == MUTEX_LOCKED_CONTENDED {
+                std.rt.pool_block_hint();
+            }
+        }
+        std.rt.exit_blocking(tok);
+    }
+}
+
 @cold
-priv fn mutex_lock_slow_inner(state_a: u64, owner_a: u64, initial: u32, hint: bool, suspendable: bool) {
+priv fn mutex_lock_slow_inner<P: MutexPark>(how: P, state_a: u64, owner_a: u64, initial: u32, suspendable: bool) {
     let tid = if suspendable { mutex_self_tid() } else { mutex_os_tid() };
     mutex_trap_deadlock(mutex_same_thread(std.rt.atomic_load_at<u64>(owner_a, Ordering.Acquire), tid));
     mutex_trap_unrecoverable(mutex_is_poisoned_state(initial));
@@ -287,24 +329,7 @@ priv fn mutex_lock_slow_inner(state_a: u64, owner_a: u64, initial: u32, hint: bo
             if !swapped { cur = prev; continue }
         }
         parked = true;
-        if hint {
-            let tok = std.rt.enter_blocking(.ContendedMutex);
-            // Sliced whenever no rescue thread is confirmed running (not only while a recovery
-            // flag is already up): an abort that arms a replacement after this park began wakes
-            // only the rescue thread, so the next slice's handoff must make it instead.
-            let retry_ns = std.rt.pool_host_wait_slice_ns();
-            if retry_ns == 0 {
-                std.rt.park_u32(state_a, MUTEX_LOCKED_CONTENDED);
-            } else {
-                std.rt.park_u32_timeout(state_a, MUTEX_LOCKED_CONTENDED, retry_ns);
-                if std.rt.atomic_load_at<u32>(state_a, Ordering.Acquire) == MUTEX_LOCKED_CONTENDED {
-                    std.rt.pool_block_hint();
-                }
-            }
-            std.rt.exit_blocking(tok);
-        } else {
-            std.rt.park_u32(state_a, MUTEX_LOCKED_CONTENDED);
-        }
+        MutexPark.park(how, state_a);
         cur = std.rt.atomic_load_at<u32>(state_a, Ordering.Relaxed);
         continue
     }

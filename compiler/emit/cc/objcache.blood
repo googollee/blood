@@ -529,13 +529,17 @@ priv fn emit_write_obj_job(
     res: LlvmEmitResult,
     host_write: HostObjWrite,
 ) -> std.Result<EmitObjWrite, EmitFault> needs { std.os.Libc } {
-    let LlvmEmitResult.Ok { bytes } = res else { return .Ok(EmitObjWrite {}) }
+    let LlvmEmitResult.Ok { bytes, frames } = res else { return .Ok(EmitObjWrite {}) }
     if host_write is .Host { replace } && job.cached is .Some(cached) {
         let (in_host, digest) = emit_try_write_host_obj(cached, bytes.view_of(), replace)
-        if in_host { return .Ok(EmitObjWrite { digest, in_host: true }) }
+        if in_host {
+            emit_write_obj_frames(cached, frames)
+            return .Ok(EmitObjWrite { digest, in_host: true })
+        }
     }
     try {
         let digest = emit_write_obj_bytes(job.obj, bytes.view_of())?
+        emit_write_obj_frames(job.obj, frames)
         .Ok(EmitObjWrite { digest, in_host: false })
     } catch {
         f => .Err(f)
@@ -556,7 +560,7 @@ priv fn emit_obj_io_workers(n: u64) -> u64 {
 priv fn emit_obj_io_weights(ix: Vec<u64>, raw: Vec<LlvmEmitResult>, slot_of_job: Vec<u64>) -> Vec<u64> {
     let out: Vec<u64> = Vec.with_capacity(ix.len())
     for k: u64 in 0..ix.len() {
-        out.push(if raw[slot_of_job[ix[k]]] is LlvmEmitResult.Ok { bytes } { bytes.len() + 4096u64 } else { 0u64 })
+        out.push(if raw[slot_of_job[ix[k]]] is LlvmEmitResult.Ok { bytes, .. } { bytes.len() + 4096u64 } else { 0u64 })
     }
     out
 }
@@ -669,4 +673,53 @@ priv fn emit_unlink_all(paths: Vec<str>) needs { std.os.Libc } {
 
 priv fn emit_unlink_remaining_ll(jobs: Vec<CcJob>, order: Vec<u64>, from: u64) needs { std.os.Libc } {
     for i: u64 in from..order.len() { std.os.unlink_quiet(jobs[order[i]].ll) }
+}
+
+/// The frame sidecar of the object at `obj`: the `(symbol hash word, frame bytes)` pairs LLVM
+/// reported while compiling it under `BLOOD_STACK_BOUNDS`, as little-endian `u64`s.
+pub fn emit_obj_frames_path(obj: str) -> str { "$obj.frames" }
+
+/// Writes `frames` beside the object at `obj` ([[emit_obj_frames_path]]). A failed write leaves the
+/// object with no sidecar, so its functions read as having no reported frame.
+priv fn emit_write_obj_frames(obj: str, frames: Vec<u64>) needs { std.os.Libc } {
+    if frames.len() == 0u64 { return }
+    let out: Vec<u8> = Vec.with_capacity(frames.len() * 8u64)
+    for w in frames {
+        for k in 0..8u64 { out.push(((w >> (k * 8u64)) & 255u64).to_u8()) }
+    }
+    let _ = try { std.os.replace_file(emit_obj_frames_path(obj), out.view_of(), std.os.Durability.RenameOnly)?; true } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+/// Adds the frame sizes in `obj`'s sidecar to `into`, by symbol hash word; an object with no
+/// sidecar, or a torn one, adds nothing; returns whether the sidecar was read.
+pub fn emit_read_obj_frames(obj: str, mut into: Map<u64, u64>) -> bool needs { std.os.Libc } {
+    let raw = std.bytes.Bytes.new()
+    let ok = try { std.os.read_file(emit_obj_frames_path(obj), mut raw)?; true } catch { std.os.Errno { .. } => false }
+    if !ok { return false }
+    let b = raw.view_of()
+    if b.len % 16u64 != 0u64 { return false }
+    let at: u64 = 0u64
+    while at < b.len {
+        let word = emit_le_u64(b, at)
+        let size = emit_le_u64(b, at + 8u64)
+        into.insert(word, size)
+        at += 16u64
+    }
+    true
+}
+
+priv fn emit_le_u64(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0u64
+    for k in 0..8u64 { v = v | (b[at + k].to_u64() << (k * 8u64)) }
+    v
+}
+
+/// Moves the frame sidecar of the object at `src`, if it has one, to sit beside `dst`, as the
+/// object itself moved ([[emit_obj_frames_path]]).
+priv fn emit_move_obj_frames(src: str, dst: str) needs { std.os.Libc } {
+    let from = emit_obj_frames_path(src)
+    if !emit_regular_file_present(from, false) { return }
+    let _ = try { std.os.rename(from, emit_obj_frames_path(dst))?; true } catch { std.os.Errno { .. } => false }
 }

@@ -1,0 +1,133 @@
+/// Tests for `compiler/link/stack_graph.blood` over a closed program.
+namespace blood.emit;
+
+priv const SG_RT: str = "namespace std.rt;\npub fn stack_sched_fork(live: u64, job: || -> ()) -> u64 { job(); live }\n"
+
+priv const SG_TASKS: str = "namespace std.tasks;\npub fn sg_fork(job: || -> ()) -> u64 { std.rt.stack_sched_fork(0u64, job) }\n"
+
+priv const SG_APP: str = "namespace sg;\nfn leaf(x: u64) -> u64 { x + 1u64 }\nfn deep(x: u64) -> u64 { leaf(x) + leaf(x + 1u64) }\nfn rec(n: u64) -> u64 { if n == 0u64 { 0u64 } else { rec(n - 1u64) } }\nfn twice(body: || -> u64) -> u64 { body() + body() }\nfn main() -> u8 {\n    let a = std.tasks.sg_fork(|| -> () { let _ = deep(1u64) })\n    let b = std.tasks.sg_fork(|| -> () { let _ = rec(3u64) })\n    let c = std.tasks.sg_fork(|| -> () { let _ = twice(|| -> u64 { leaf(2u64) }) })\n    if a + b + c == 0u64 { 0u8 } else { 1u8 }\n}\n"
+
+/// Whether any node on `path` has a name containing `part`.
+priv fn sg_path_has(g: blood.link.StackGraph, path: Vec<u64>, part: str) -> bool {
+    for p in path { if std.text.contains(g.nodes[p].name, part) { return true } }
+    false
+}
+
+test "stack_graph finds the fork jobs, follows a closure parameter, and stops at the fork boundary" {
+    provide { std.os.Libc } {
+        let target = blood.drive_core.host_target_triple()
+        let closed = try { ed_k2_close_files([("std/rt.blood", SG_RT), ("std/tasks.blood", SG_TASKS), ("src/sg.blood", SG_APP)], "sg.main", target)? } catch {
+            compiler.BodyGap { reason } => { std.test.assert_eq("close failed: $reason", reason, ""); return }
+            NotFound {} => { assert false; return }
+        }
+        let (prog, _) = closed
+        let units: Vec<blood.link.LinkUnit> = []
+        for u in prog.units { units.push(u.unit.clone()) }
+        let g = blood.link.stack_graph(units.view_of(), target)
+        assert g.jobs.len() == 3u64
+        let b = blood.link.stack_bounds(g.nodes.view_of())
+        let cycles: u64 = 0u64
+        let bounded: u64 = 0u64
+        for j in g.jobs {
+            let path = blood.link.stack_bound_path(b, j)
+            if b.why[j] is blood.link.StackWhy.Cycle {
+                cycles += 1u64
+                assert sg_path_has(g, path, "rec")
+            } else {
+                assert (b.why[j] is blood.link.StackWhy.Bounded)
+                bounded += 1u64
+                assert sg_path_has(g, path, "deep") || sg_path_has(g, path, "twice")
+                assert !sg_path_has(g, path, "stack_sched_fork")
+            }
+        }
+        assert cycles == 1u64 && bounded == 2u64
+        // The main function reaches the fork boundary, which does not call the jobs.
+        for i in 0..g.nodes.len() {
+            if std.text.contains(g.nodes[i].name, "stack_sched_fork") { assert (b.why[i] is blood.link.StackWhy.Bounded) }
+        }
+    }
+}
+
+priv const SG_RT_EXTERN: str = "namespace std.rt;\npub fn stack_sched_fork(live: u64, job: || -> ()) -> u64 { job(); live }\npriv shareable extern service SgSys {\n    @bound(64) fn sg_clock() -> i32 = \"sg_clock\";\n    @sanitizer_hook fn sg_hook() -> i32 = \"sg_hook\";\n    fn sg_raw() -> i32 = \"sg_raw\";\n}\npub fn sg_tick() -> i32 { provide { SgSys } { SgSys.sg_hook() + SgSys.sg_clock() } }\npub fn sg_peek() -> i32 { provide { SgSys } { SgSys.sg_raw() } }\n"
+
+priv const SG_TASKS_EXTERN: str = "namespace std.tasks;\npub fn sg_fork(job: || -> ()) -> u64 { std.rt.stack_sched_fork(0u64, job) }\npub fn sg_tick() -> i32 { std.rt.sg_tick() }\npub fn sg_peek() -> i32 { std.rt.sg_peek() }\n"
+
+priv const SG_APP_EXTERN: str = "namespace sg;\nfn main() -> u8 {\n    let a = std.tasks.sg_fork(|| -> () { let _ = std.tasks.sg_tick() })\n    let b = std.tasks.sg_fork(|| -> () { let _ = std.tasks.sg_peek() })\n    if a + b == 0u64 { 0u8 } else { 1u8 }\n}\n"
+
+test "a C call with @bound(N) counts as a leaf of frame N; one without is listed in the report, and a @sanitizer_hook is left out" {
+    provide { std.os.Libc } {
+        let target = blood.drive_core.host_target_triple()
+        let closed = try { ed_k2_close_files([("std/rt.blood", SG_RT_EXTERN), ("std/tasks.blood", SG_TASKS_EXTERN), ("src/sg.blood", SG_APP_EXTERN)], "sg.main", target)? } catch {
+            compiler.BodyGap { reason } => { std.test.assert_eq("close failed: $reason", reason, ""); return }
+            NotFound {} => { assert false; return }
+        }
+        let (prog, _) = closed
+        let units: Vec<blood.link.LinkUnit> = []
+        for u in prog.units { units.push(u.unit.clone()) }
+        let g = blood.link.stack_graph(units.view_of(), target)
+        assert g.jobs.len() == 2u64
+        let b = blood.link.stack_bounds(g.nodes.view_of())
+        let bounded: u64 = 0u64
+        for j in g.jobs {
+            let path = blood.link.stack_bound_path(b, j)
+            if b.why[j] is blood.link.StackWhy.Bounded {
+                bounded += 1u64
+                assert sg_path_has(g, path, "extern sg_clock")
+                assert b.bytes[j] >= 64u64 + 8u64
+            } else {
+                std.test.assert_eq("the unbounded job reaches sg_raw", b.why[j] is blood.link.StackWhy.Foreign { what } && what == "sg_raw", true)
+            }
+        }
+        assert bounded == 1u64
+        let text = blood.link.stack_report(g, Map.new<u64, u64>())
+        std.test.assert_eq("report lists sg_raw: $text", std.text.contains(text, "C code `sg_raw`, called from "), true)
+        std.test.assert_eq("report gives the floor: $text", std.text.contains(text, "leaving these out"), true)
+        std.test.assert_eq("no sanitizer hook: $text", std.text.contains(text, "sg_hook"), false)
+    }
+}
+
+priv const SG_RT_CARRIER: str = "namespace std.rt;\npub fn stack_sched_fork(live: u64, job: || -> ()) -> u64 { job(); live }\npub fn stack_on_carrier(work: || -> ()) { work() }\npriv fn sg_spin(n: u64) -> u64 { if n == 0u64 { 0u64 } else { sg_spin(n - 1u64) } }\npub fn sg_hint() { stack_on_carrier({ => let _ = sg_spin(3u64) }) }\npub fn sg_hint_here() { let _ = sg_spin(3u64) }\n"
+
+priv const SG_TASKS_CARRIER: str = "namespace std.tasks;\npub fn sg_fork(job: || -> ()) -> u64 { std.rt.stack_sched_fork(0u64, job) }\npub fn sg_hint() { std.rt.sg_hint() }\npub fn sg_hint_here() { std.rt.sg_hint_here() }\n"
+
+priv const SG_APP_CARRIER: str = "namespace sg;\nfn main() -> u8 {\n    let a = std.tasks.sg_fork(|| -> () { std.tasks.sg_hint() })\n    let b = std.tasks.sg_fork(|| -> () { std.tasks.sg_hint_here() })\n    if a + b == 0u64 { 0u8 } else { 1u8 }\n}\n"
+
+test "stack_on_carrier's work is not counted in a job's bound; the same code called in place is" {
+    provide { std.os.Libc } {
+        let target = blood.drive_core.host_target_triple()
+        let closed = try { ed_k2_close_files([("std/rt.blood", SG_RT_CARRIER), ("std/tasks.blood", SG_TASKS_CARRIER), ("src/sg.blood", SG_APP_CARRIER)], "sg.main", target)? } catch {
+            compiler.BodyGap { reason } => { std.test.assert_eq("close failed: $reason", reason, ""); return }
+            NotFound {} => { assert false; return }
+        }
+        let (prog, _) = closed
+        let units: Vec<blood.link.LinkUnit> = []
+        for u in prog.units { units.push(u.unit.clone()) }
+        let g = blood.link.stack_graph(units.view_of(), target)
+        assert g.jobs.len() == 2u64
+        let b = blood.link.stack_bounds(g.nodes.view_of())
+        let bounded: u64 = 0u64
+        let cycles: u64 = 0u64
+        for j in g.jobs {
+            let path = blood.link.stack_bound_path(b, j)
+            if b.why[j] is blood.link.StackWhy.Bounded {
+                bounded += 1u64
+                assert sg_path_has(g, path, "stack_on_carrier")
+                assert !sg_path_has(g, path, "sg_spin")
+            } else {
+                assert (b.why[j] is blood.link.StackWhy.Cycle)
+                cycles += 1u64
+                assert sg_path_has(g, path, "sg_spin")
+            }
+        }
+        assert bounded == 1u64 && cycles == 1u64
+    }
+}
+
+test "stack_bounds_table_ll lists each job's closure adapter, weakly, beside its bound" {
+    let h = compiler.SymbolHash { a: 1u64, b: 2u64, c: 3u64, d: 4u64 }
+    let ll = compiler.stack_bounds_table_ll("x86_64-unknown-linux-gnu", [(h, 2904u64)], compiler.TargetCpuAttrs {})
+    let thunk = compiler.closure_thunk_symbol(h)
+    assert ll.contains("declare extern_weak void $thunk()\n")
+    assert ll.contains("{ i64 1, [1 x { ptr, i64 }] [{ ptr, i64 } { ptr $thunk, i64 2904 }] }")
+    assert ll.contains("define hidden i64 @${compiler.STACK_BOUNDS_SYM}()")
+}

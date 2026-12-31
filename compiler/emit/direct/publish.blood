@@ -473,7 +473,9 @@ priv fn emit_receipt_move_result(receipts: ObjectReceipts, objs_dir: str, scope:
             Option.Some { value: pk } => Option.Some { value: (mv.pgo_src.clone(), mv.pgo_dst.clone(), pk) }
             Option.None => Option.None
         }
-        std.Result<ReceiptMoveDone, EmitFault>.Ok { value: emit_receipt_move_one_with(dest, scope, shard, mv.unit_name, mv.src, mv.dst, mv.known, pgo_note)? }
+        let done = emit_receipt_move_one_with(dest, scope, shard, mv.unit_name, mv.src, mv.dst, mv.known, pgo_note)?
+        emit_move_obj_frames(mv.src, mv.dst)
+        std.Result<ReceiptMoveDone, EmitFault>.Ok { value: done }
     } catch {
         fault => std.Result<ReceiptMoveDone, EmitFault>.Err { error: fault }
     }

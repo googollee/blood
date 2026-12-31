@@ -592,7 +592,8 @@ pub fn lockdep_dispatch(op: u32, a: u64, b: u64, c: u64) -> u64 {
     let hook: (u64, u64, u64) = rt_job_parts_fn(|| -> () {
         lockdep_dispatch_body(op, a, b, c, caller_depth, res_a);
     });
-    lockdep_dispatch_run(hook);
+    // The checks run deep, so a `StackTasks` task runs them on the carrier's stack.
+    std.rt.stack_on_carrier({ => lockdep_dispatch_run(hook) });
     let _ = std.u64.black_box(hook.1);
     let ans: u64 = rt_load_u64(res_a, 0u64);
     let _ = std.u64.black_box(res_a);

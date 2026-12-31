@@ -1,0 +1,19 @@
+/// The link's stack bound table object (`BLOOD_STACK_BOUNDS`): what sizes each `StackTasks` fork
+/// job's stack by its bound. Rendered by [[compiler.stack_bounds_table_ll]] and compiled beside
+/// the shards, as the stage-id object is.
+namespace blood.emit;
+
+/// Compiles the table for `bounds` (each bounded fork job's symbol hash and bytes) into
+/// `objs_dir`, returning the object's path and the compile's PGO report.
+pub fn stack_bounds_object(target: str, bounds: [(compiler.SymbolHash, u64)], cfg: EmitConfig, objs_dir: str) -> (str, PgoReport) needs { std.os.Libc } fails { EmitFault } {
+    let ll = compiler.stack_bounds_table_ll(target, bounds, emit_target_cpu_attrs(cfg.cc))
+    let bytes_hex = emit_bytes_hex(ll)
+    let unit = EmittedUnit { name: "stack_bounds", ir: ll, key: blood.Hash.def(blood.zero_hash()), bytes_hex: bytes_hex.clone(), shared: [] }
+    let obj_name = emit_shard_obj_name(cfg.cc, bytes_hex)
+    let obj = emit_obj_path(objs_dir, cfg.cc, bytes_hex)
+    let plan = EmitPlan { target: target.clone(), units: [unit], hits: 0, renders: 1 }
+    let objs_fd: std.os.DirFd = emit_ensure_real_dir(objs_dir)?
+    defer std.os.DirFd.close_quiet(move objs_fd)
+    let compiled = compile_objects(plan, cfg, objs_dir)?
+    (compiled.host_paths.get_cloned(obj_name) ?? obj, compiled.pgo)
+}

@@ -221,3 +221,24 @@ test "a task stack holds a TSan fibre only while its job runs" {
     assert rt_load_u64(cell, 0u64) == 5050u64
     rt_free(cell)
 }
+
+test "the stack bound table sorts by code address and finds each job's bound by binary search" {
+    let codes: [u64; 7] = [70u64, 10u64, 50u64, 30u64, 60u64, 20u64, 40u64]
+    let t = stack_zeroed(8u64 + 7u64 * 16u64)
+    rt_store_u64(t, 0u64, 7u64)
+    for i: u64 in 0u64..7u64 {
+        rt_store_u64(t, 8u64 + i * 16u64, codes[i])
+        rt_store_u64(t, 16u64 + i * 16u64, codes[i] * 100u64)
+    }
+    stack_bounds_heap_sort(t + 8u64, 7u64)
+    for i: u64 in 0u64..7u64 {
+        assert rt_load_u64(t, 8u64 + i * 16u64) == (i + 1u64) * 10u64
+        assert rt_load_u64(t, 16u64 + i * 16u64) == (i + 1u64) * 1000u64
+    }
+    for c in codes { assert stack_bounds_find(t, c) == c * 100u64 }
+    assert stack_bounds_find(t, 5u64) == 0u64
+    assert stack_bounds_find(t, 35u64) == 0u64
+    assert stack_bounds_find(t, 99u64) == 0u64
+    rt_store_u64(t, 0u64, 0u64)
+    assert stack_bounds_find(t, 10u64) == 0u64
+}

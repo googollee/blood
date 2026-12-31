@@ -22,10 +22,12 @@ namespace std.rt;
 
 priv shareable extern service StackSwitchSys {
     /// Saves the callee-saved registers on this stack, stores its stack pointer at `from`, loads
-    /// `to` and returns `val` on that stack.
-    fn switch_to(from: u64, to: u64, val: u64) -> u64 = "__blood_stack_switch";
+    /// `to` and returns `val` on that stack. The pushes are its only stack use on this side: 48 bytes
+    /// (`compiler/llvm/runtime/stack_switch.blood`).
+    @bound(48) fn switch_to(from: u64, to: u64, val: u64) -> u64 = "__blood_stack_switch";
     /// The stack pointer to switch to for a first entry into `entry(arg)` on the stack below `top`.
-    fn first_frame(top: u64, entry: u64, arg: u64) -> u64 = "__blood_stack_init";
+    /// A leaf of stores with no frame of its own.
+    @bound(16) fn first_frame(top: u64, entry: u64, arg: u64) -> u64 = "__blood_stack_init";
     /// Bytes of one context block.
     fn ctx_bytes() -> u64 = "__blood_task_ctx_bytes";
     /// Writes a fresh thread's runtime state into the context block at `ctx`.
@@ -66,24 +68,36 @@ priv const STK_BACK_BOTTOM: u64 = 144u64;
 priv const STK_BACK_SIZE: u64 = 152u64;
 priv const STK_TSAN_TASK: u64 = 160u64;
 priv const STK_TSAN_BACK: u64 = 168u64;
+/// The call block of [[task_stack_call]], spread over the control block's free words. Its first
+/// word (`CALL_SP`) holds the task's stack pointer while the call runs, as `@__blood_stack_start`
+/// reads it on the call's return; `CALL_MARK`, one word above, is [[STACK_CALL_MARK]] meanwhile.
+priv const STK_CALL_SP: u64 = 112u64;
+priv const STK_CALL_MARK: u64 = 120u64;
+priv const STK_CALL_CODE: u64 = 176u64;
+priv const STK_CALL_ENV: u64 = 184u64;
+/// What `CALL_MARK` holds while a call runs. [[stack_entry]] reads the word above its argument to
+/// tell a call block from a control block, whose word there is the task's stack pointer.
+priv const STACK_CALL_MARK: u64 = 1u64;
+/// Bytes left free below the resumer's saved stack pointer before a call's first frame.
+priv const STACK_CALL_GAP: u64 = 256u64;
 /// Bytes of the control block, a multiple of 16 so the stack below it starts aligned.
 priv const STK_CTL_BYTES: u64 = 192u64;
 
 /// The sanitizer fibre entry points, called through their addresses because a plain build has
-/// none of them.
+/// none of them. Only a sanitizer image calls them, so each is `@sanitizer_hook`.
 priv shareable extern service StackFiberCall {
     /// `__sanitizer_start_switch_fiber(save, bottom, size)`.
-    @indirect fn start_switch(fp: u64, save: u64, bottom: u64, size: u64);
+    @sanitizer_hook @indirect fn start_switch(fp: u64, save: u64, bottom: u64, size: u64);
     /// `__sanitizer_finish_switch_fiber(save, bottom_out, size_out)`.
-    @indirect fn finish_switch(fp: u64, save: u64, bottom_out: u64, size_out: u64);
+    @sanitizer_hook @indirect fn finish_switch(fp: u64, save: u64, bottom_out: u64, size_out: u64);
     /// `__tsan_get_current_fiber()`.
-    @indirect fn current(fp: u64) -> u64;
+    @sanitizer_hook @indirect fn current(fp: u64) -> u64;
     /// `__tsan_create_fiber(flags)`.
-    @indirect fn create(fp: u64, flags: u32) -> u64;
+    @sanitizer_hook @indirect fn create(fp: u64, flags: u32) -> u64;
     /// `__tsan_destroy_fiber(fiber)`.
-    @indirect fn destroy(fp: u64, fiber: u64);
+    @sanitizer_hook @indirect fn destroy(fp: u64, fiber: u64);
     /// `__tsan_switch_to_fiber(fiber, flags)`.
-    @indirect fn switch_to(fp: u64, fiber: u64, flags: u32);
+    @sanitizer_hook @indirect fn switch_to(fp: u64, fiber: u64, flags: u32);
 }
 
 /// Words of the fibre-hook table at [[ROOT_STACK_FIBER_HOOKS]]: whether it is filled in, then
@@ -127,17 +141,26 @@ priv fn stack_fiber_fp(at: u64) -> u64 {
     if t == 0u64 { 0u64 } else { rt_load_u64(t, at) }
 }
 
+/// [[stack_fiber_fp]] without filling the table in: `0` until [[stack_fiber_hooks]] has run. What
+/// runs only after a resume (the switches, a task's suspend and calls) reads this, so no task stack
+/// reaches the table's `mmap` and `dlsym`: [[task_stack_resume]] fills it in on the resumer's side.
+priv fn stack_fiber_peek(at: u64) -> u64 {
+    let t = atomic_load_at<u64>(root_at(ROOT_STACK_FIBER_HOOKS), std.sync.Ordering.Acquire)
+    if t == 0u64 || atomic_load_at<u64>(t + FIBER_READY, std.sync.Ordering.Acquire) == 0u64 { return 0u64 }
+    rt_load_u64(t, at)
+}
+
 /// Tells ASan the stack is about to change to the `size` bytes at `bottom`. `save` is where the
 /// leaving side's fake stack is kept, or `0` when that side never runs again.
 priv fn asan_switch_start(save: u64, bottom: u64, size: u64) {
-    let fp = stack_fiber_fp(FIBER_ASAN_START)
+    let fp = stack_fiber_peek(FIBER_ASAN_START)
     if fp != 0u64 { provide { StackFiberCall } { StackFiberCall.start_switch(fp, save, bottom, size) } }
 }
 
 /// Tells ASan the switch has landed, with the fake stack kept at `save` (`0` on a first entry);
 /// with `ctl` non-zero, the stack it came from is written to the control block's resumer words.
 priv fn asan_switch_finish(save: u64, ctl: u64) {
-    let fp = stack_fiber_fp(FIBER_ASAN_FINISH)
+    let fp = stack_fiber_peek(FIBER_ASAN_FINISH)
     if fp == 0u64 { return }
     let keep = if save == 0u64 { 0u64 } else { rt_load_u64(save, 0u64) }
     let bottom = if ctl == 0u64 { 0u64 } else { ctl + STK_BACK_BOTTOM }
@@ -189,12 +212,22 @@ pub fn task_stack_new(bytes: u64, code: u64, env: u64) -> u64 {
     ctl
 }
 
+/// The pages above a task stack holding its control block and both context blocks.
+priv fn stack_ctl_area() -> u64 {
+    (STK_CTL_BYTES + 2u64 * stack_ctx_bytes() + TASK_STACK_GUARD_BYTES - 1u64) & ~(TASK_STACK_GUARD_BYTES - 1u64)
+}
+
+/// The bytes of the stack [[task_stack_map]] mapped for `ctl`: what it was asked for, in whole pages.
+pub fn task_stack_bytes(ctl: u64) -> u64 {
+    rt_load_u64(ctl, STK_MAP_BYTES) - TASK_STACK_GUARD_BYTES - stack_ctl_area()
+}
+
 /// Maps a task stack of `bytes` (rounded up to whole pages) with nothing to run yet, and returns
 /// its control block, or `0` when the host refuses the mapping or has no stack switch.
 pub fn task_stack_map(bytes: u64) -> u64 {
     if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return 0u64 }
     let stack = (bytes + TASK_STACK_GUARD_BYTES - 1u64) & ~(TASK_STACK_GUARD_BYTES - 1u64)
-    let map_bytes = stack + TASK_STACK_GUARD_BYTES + ((STK_CTL_BYTES + 2u64 * stack_ctx_bytes() + TASK_STACK_GUARD_BYTES - 1u64) & ~(TASK_STACK_GUARD_BYTES - 1u64))
+    let map_bytes = stack + TASK_STACK_GUARD_BYTES + stack_ctl_area()
     let map: u64 = provide { std.rt.RtSys } {
         std.rt.RtSys.mmap(0u64, map_bytes, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
     }
@@ -225,6 +258,7 @@ pub fn task_stack_start(ctl: u64, code: u64, env: u64, pay: u64) {
     rt_store_u64(ctl, STK_TASK_SP, provide { StackSwitchSys } { StackSwitchSys.first_frame(top, entry, ctl) })
     rt_store_u64(ctl, STK_CODE, code)
     rt_store_u64(ctl, STK_ENV, at)
+    rt_store_u64(ctl, STK_CALL_MARK, 0u64)
     rt_store_u64(ctl, STK_DONE, 0u64)
     provide { StackSwitchSys } { StackSwitchSys.ctx_init(stack_task_ctx(ctl)) }
     rt_store_u64(ctl, STK_ASAN_TASK_FAKE, 0u64)
@@ -269,7 +303,7 @@ pub fn task_stack_resume(ctl: u64) -> bool {
 /// On the task at `ctl`: switches back to whoever resumed it, and returns at the next resume.
 pub fn task_stack_suspend(ctl: u64) {
     let back = rt_load_u64(ctl, STK_BACK_SP)
-    let tsan_switch = stack_fiber_fp(FIBER_TSAN_SWITCH)
+    let tsan_switch = stack_fiber_peek(FIBER_TSAN_SWITCH)
     let tsan_back = rt_load_u64(ctl, STK_TSAN_BACK)
     asan_switch_start(ctl + STK_ASAN_TASK_FAKE, rt_load_u64(ctl, STK_BACK_BOTTOM), rt_load_u64(ctl, STK_BACK_SIZE))
     provide { StackSwitchSys, StackFiberCall } {
@@ -278,6 +312,38 @@ pub fn task_stack_suspend(ctl: u64) {
     }
     asan_switch_finish(ctl + STK_ASAN_TASK_FAKE, ctl)
 }
+
+/// On the task at `ctl`: runs `code(env)` (a closure's parts; `env` is read in place) on the stack
+/// of whoever resumed the task, below the frames it left there, and returns `true` once the call
+/// returns. The task's runtime state stays as it is: only the stack changes, so the call sees the
+/// task's thread-locals, scopes and arena. Returns `false`, running nothing, inside such a call (it
+/// is on that stack already) and when a sanitizer's fibre hooks are in the image, which would need
+/// telling about the switch; the caller then runs the call itself. A trap that unwinds out of the
+/// call leaves the task on its own stack with the call still marked: [[task_stack_call_reset]]
+/// clears it.
+pub fn task_stack_call(ctl: u64, code: u64, env: u64) -> bool {
+    if rt_load_u64(ctl, STK_CALL_MARK) != 0u64 { return false }
+    // A table not filled in yet holds no sanitizer as far as this knows, so it does not switch.
+    let t = atomic_load_at<u64>(root_at(ROOT_STACK_FIBER_HOOKS), std.sync.Ordering.Acquire)
+    if t == 0u64 || atomic_load_at<u64>(t + FIBER_READY, std.sync.Ordering.Acquire) == 0u64 { return false }
+    if stack_fiber_peek(FIBER_ASAN_START) != 0u64 || stack_fiber_peek(FIBER_TSAN_SWITCH) != 0u64 { return false }
+    let back = rt_load_u64(ctl, STK_BACK_SP)
+    if back == 0u64 { return false }
+    rt_store_u64(ctl, STK_CALL_CODE, code)
+    rt_store_u64(ctl, STK_CALL_ENV, env)
+    rt_store_u64(ctl, STK_CALL_MARK, STACK_CALL_MARK)
+    let entry = std.ffi.CFn.raw(provide { StackEntrySys } { StackEntrySys.entry() })
+    let block = ctl + STK_CALL_SP
+    provide { StackSwitchSys } {
+        let sp = StackSwitchSys.first_frame(back - STACK_CALL_GAP, entry, block)
+        let _ = StackSwitchSys.switch_to(block, sp, 0u64)
+    }
+    rt_store_u64(ctl, STK_CALL_MARK, 0u64)
+    true
+}
+
+/// Clears the mark of a [[task_stack_call]] that a trap unwound out of, on the task at `ctl`.
+pub fn task_stack_call_reset(ctl: u64) { rt_store_u64(ctl, STK_CALL_MARK, 0u64) }
 
 /// Unmaps the task stack at `ctl`. A task that has not finished loses its stack with its frames.
 pub fn task_stack_free(ctl: u64) {
@@ -293,11 +359,18 @@ pub fn task_stack_low(ctl: u64) -> u64 { rt_load_u64(ctl, STK_MAP) + TASK_STACK_
 
 /// The first code a task stack runs, called by `@__blood_stack_start` with the C ABI: the task's
 /// job, then its arena block's release and the finished mark. Its return switches back with [[STK_FINISHED]].
+/// Also the first code of a [[task_stack_call]], given the call block: it runs the call and returns.
 ///
 /// Registered in `INTERNAL_EXPORT_HOOKS`.
 @c_fn("blood_rt_stack_entry")
 pub fn stack_entry(ctl: u64) -> u64 {
     if ctl == 0u64 { return STK_FINISHED }
+    if rt_load_u64(ctl, STK_CALL_MARK - STK_CALL_SP) == STACK_CALL_MARK {
+        let code = rt_load_u64(ctl, STK_CALL_CODE - STK_CALL_SP)
+        let env = rt_load_u64(ctl, STK_CALL_ENV - STK_CALL_SP)
+        provide { JobSys } { JobSys.run(code, env) };
+        return 0u64
+    }
     asan_switch_finish(0u64, ctl)
     let code = rt_load_u64(ctl, STK_CODE)
     let env = rt_load_u64(ctl, STK_ENV)

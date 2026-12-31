@@ -173,11 +173,12 @@ pub struct Llvm {
 /// own section on ELF targets as `-ffunction-sections -fdata-sections` (never applied on Windows
 /// COFF, Mach-O, or WebAssembly), `verify` runs LLVM's verifier first, and `asm` emits assembly
 /// text in place of the object.
-pub struct ObjOptions { triple: str, cpu: str = "generic", features: str = "", elf: bool, level: i32 = 0, verify: bool = true, asm: bool = false }
+pub struct ObjOptions { triple: str, cpu: str = "generic", features: str = "", elf: bool, level: i32 = 0, verify: bool = true, asm: bool = false, frames: bool = false }
 
 /// Result of compiling one module to in-memory object bytes in `libllvm_compile_units_to_bytes`.
 priv enum LlvmEmitResult {
-    Ok { bytes: std.bytes.Bytes }
+    /// `frames` holds `(symbol hash word, frame bytes)` pairs, flat, when [[ObjOptions.frames]] asked for them.
+    Ok { bytes: std.bytes.Bytes, frames: Vec<u64> }
     Err { msg: str }
 }
 
@@ -786,8 +787,10 @@ priv fn Llvm.compile_tiles(l: Llvm, units: [EmittedUnit], unit_indices: [u64], l
                 }
                 if tms[li] != 0u64 {
                     let ns = LibllvmPhaseNs {}
+                    let frames: Vec<u64> = []
                     let one: LlvmEmitResult = try {
-                        LlvmEmitResult.Ok { bytes: l.compile_unit(units[unit_indices[pos]], libllvm_options_at(o, level), tms[li], trace, mut ns)? }
+                        let bytes = l.compile_unit(units[unit_indices[pos]], libllvm_options_at(o, level), tms[li], trace, mut ns, mut frames)?
+                        LlvmEmitResult.Ok { bytes, frames: move frames }
                     } catch {
                         LlvmFault { msg } => LlvmEmitResult.Err { msg }
                     }
@@ -814,7 +817,7 @@ priv fn libllvm_level_failed(pos: u64, level: i32) -> (u64, LlvmEmitResult) {
 priv fn libllvm_options_at(base: ObjOptions, level: i32) -> ObjOptions {
     ObjOptions {
         triple: base.triple.clone(), cpu: base.cpu.clone(), features: base.features.clone(),
-        elf: base.elf, level, verify: base.verify, asm: base.asm,
+        elf: base.elf, level, verify: base.verify, asm: base.asm, frames: base.frames,
     }
 }
 
@@ -850,14 +853,20 @@ priv fn libllvm_should_discard_value_names(o: ObjOptions) -> bool {
     !o.verify && !o.asm
 }
 
-/// Per-compile diagnostic handler state cell offsets and layout (40 bytes, 8-byte aligned).
+/// Per-compile diagnostic handler state cell offsets and layout (72 bytes, 8-byte aligned).
 priv const LIBLLVM_DIAG_SEV_OFF: u64 = 0
 priv const LIBLLVM_DIAG_DESC_OFF: u64 = 8
 priv const LIBLLVM_DIAG_FREE_OFF: u64 = 16
 priv const LIBLLVM_DIAG_HIT_OFF: u64 = 24
 /// Owned `char*` message from `LLVMGetDiagInfoDescription` (or `0`), decoded via [[libllvm_diag_text]] and freed via `LLVMDisposeMessage`.
 priv const LIBLLVM_DIAG_MSG_OFF: u64 = 32
-priv const LIBLLVM_DIAG_CELL_BYTES: u64 = 40
+/// Whether to keep each function's frame size ([[ObjOptions.frames]]): `1` or `0`.
+priv const LIBLLVM_DIAG_FRAMES_ON_OFF: u64 = 40
+/// A native buffer of `(symbol hash word, frame bytes)` `u64` pairs, its length and capacity in words.
+priv const LIBLLVM_DIAG_FRAMES_PTR_OFF: u64 = 48
+priv const LIBLLVM_DIAG_FRAMES_LEN_OFF: u64 = 56
+priv const LIBLLVM_DIAG_FRAMES_CAP_OFF: u64 = 64
+priv const LIBLLVM_DIAG_CELL_BYTES: u64 = 72
 priv const LIBLLVM_DIAG_CELL_ALIGN: u64 = 8
 
 priv const LIBLLVM_DIAG_HIT_NONE: u64 = 0
@@ -878,6 +887,66 @@ priv fn libllvm_diag_text(raw: u64) -> str fails { LlvmFault } {
             bytes.into_str_lossy()
         }
     }
+}
+
+/// The function and frame size of LLVM's `stack frame size (N) exceeds limit (M) in function 'F'`:
+/// `F`'s symbol hash word ([[compiler.fn_symbol_hash_word]], `0` for a symbol not shaped like a
+/// Blood function's) and `N`.
+priv fn libllvm_frame_report(text: str) -> Option<(u64, u64)> {
+    let head = "stack frame size ("
+    let .Ok(at) = (try std.text.find(text, head)) else { return .None }
+    let size: u64 = 0u64
+    let i = at + head.len()
+    let digits: u64 = 0u64
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' {
+        size = size * 10u64 + (text.byte(i) - '0').to_u64()
+        i += 1u64
+        digits += 1u64
+    }
+    if digits == 0u64 { return .None }
+    let mark = "in function '"
+    let .Ok(fa) = (try std.text.find(text, mark)) else { return .Some((0u64, size)) }
+    let start = fa + mark.len()
+    let end = start
+    while end < text.len() && text.byte(end) != '\'' { end += 1u64 }
+    .Some((compiler.fn_symbol_hash_word(text[start..end]) ?? 0u64, size))
+}
+
+/// Appends `(word, size)` to the frame buffer of the diagnostic cell `ctx`, growing it by doubling;
+/// a refused allocation drops the pair (the function then reads as having no reported frame).
+priv fn libllvm_frames_push(ctx: u64, word: u64, size: u64) {
+    let ptr = std.rt.atomic_load_at<u64>(ctx + LIBLLVM_DIAG_FRAMES_PTR_OFF, .Relaxed)
+    let len = std.rt.atomic_load_at<u64>(ctx + LIBLLVM_DIAG_FRAMES_LEN_OFF, .Relaxed)
+    let cap = std.rt.atomic_load_at<u64>(ctx + LIBLLVM_DIAG_FRAMES_CAP_OFF, .Relaxed)
+    if len + 2u64 > cap {
+        let grown = if cap == 0u64 { 512u64 } else { cap * 2u64 }
+        let fresh = std.rt.cell_alloc_native(grown * 8u64, 8u64)
+        if fresh == 0u64 { return }
+        for k in 0..len { std.rt.atomic_store_at<u64>(fresh + k * 8u64, std.rt.atomic_load_at<u64>(ptr + k * 8u64, .Relaxed), .Relaxed) }
+        if ptr != 0u64 { std.rt.cell_free_native(ptr) }
+        std.rt.atomic_store_at<u64>(ctx + LIBLLVM_DIAG_FRAMES_PTR_OFF, fresh, .Relaxed)
+        std.rt.atomic_store_at<u64>(ctx + LIBLLVM_DIAG_FRAMES_CAP_OFF, grown, .Relaxed)
+        ptr = fresh
+    }
+    std.rt.atomic_store_at<u64>(ptr + len * 8u64, word, .Relaxed)
+    std.rt.atomic_store_at<u64>(ptr + (len + 1u64) * 8u64, size, .Relaxed)
+    std.rt.atomic_store_at<u64>(ctx + LIBLLVM_DIAG_FRAMES_LEN_OFF, len + 2u64, .Relaxed)
+}
+
+/// Takes the frame pairs out of the diagnostic cell `ctx` and frees its buffer.
+priv fn libllvm_frames_take(ctx: u64) -> Vec<u64> {
+    let ptr = std.rt.atomic_load_at<u64>(ctx + LIBLLVM_DIAG_FRAMES_PTR_OFF, .Relaxed)
+    let len = std.rt.atomic_load_at<u64>(ctx + LIBLLVM_DIAG_FRAMES_LEN_OFF, .Relaxed)
+    let out: Vec<u64> = Vec.with_capacity(len)
+    for k in 0..len { out.push(std.rt.atomic_load_at<u64>(ptr + k * 8u64, .Relaxed)) }
+    if ptr != 0u64 { std.rt.cell_free_native(ptr) }
+    out
+}
+
+/// `ir` with the frame-size warning limit lowered to `0`, so LLVM reports every function's frame.
+/// The limit drives only that diagnostic, so the object's bytes do not change.
+priv fn libllvm_ir_report_frames(ir: str) -> str {
+    std.text.replace(ir, "\"warn-stack-size\"=\"${compiler.MAX_STACK_FRAME_BYTES}\"", "\"warn-stack-size\"=\"0\"")
 }
 
 @c_fn("blood_emit_libllvm_diag_handler")
@@ -903,6 +972,17 @@ priv fn libllvm_diag_handler(diag: u64, ctx: u64) {
             return
         }
         if blood.drive_core.stderr_has_stack_frame_overflow(text) {
+            // With frames kept, every function reports its frame (the limit is 0): only one over
+            // the real ceiling is an overflow.
+            if std.rt.atomic_load_at<u64>(ctx + LIBLLVM_DIAG_FRAMES_ON_OFF, .Relaxed) != 0u64 {
+                if libllvm_frame_report(text) is .Some((word, size)) {
+                    if size <= compiler.MAX_STACK_FRAME_BYTES {
+                        if word != 0u64 { libllvm_frames_push(ctx, word, size) }
+                        LlvmC.v1(free_fp, raw)
+                        return
+                    }
+                }
+            }
             std.rt.atomic_store_at<u64>(ctx + LIBLLVM_DIAG_MSG_OFF, raw, .Relaxed)
             std.rt.atomic_store_at<u64>(ctx + LIBLLVM_DIAG_HIT_OFF, LIBLLVM_DIAG_HIT_FRAME, .Relaxed)
         } else if sev == LLVM_DS_ERROR {
@@ -922,7 +1002,9 @@ priv fn libllvm_diag_handler(diag: u64, ctx: u64) {
 /// [[Llvm.prepare_module_with]] (emitted object bytes are unchanged because `GlobalValue` names are
 /// never discarded). Under `trace` it stamps the parse, pass pipeline and codegen it ran into `ns`;
 /// otherwise it reads no clock.
-priv fn Llvm.compile_bytes_with(l: Llvm, ir: str, name: str, o: ObjOptions, tm: u64, trace: bool, mut ns: LibllvmPhaseNs) -> std.bytes.Bytes fails { LlvmFault } {
+/// With [[ObjOptions.frames]], also fills `frames` with each Blood function's `(symbol hash word,
+/// frame bytes)` as LLVM reports them.
+priv fn Llvm.compile_bytes_with(l: Llvm, ir: str, name: str, o: ObjOptions, tm: u64, trace: bool, mut ns: LibllvmPhaseNs, mut frames: Vec<u64>) -> std.bytes.Bytes fails { LlvmFault } {
     provide { LlvmC } {
         let ctx = LlvmC.h0(l.ctx_new)
         if ctx == 0 { fail LlvmFault { msg: "LLVMContextCreate returned null" } }
@@ -936,11 +1018,18 @@ priv fn Llvm.compile_bytes_with(l: Llvm, ir: str, name: str, o: ObjOptions, tm: 
         std.rt.atomic_store_at<u64>(diag_cell + LIBLLVM_DIAG_FREE_OFF, l.msg_free, .Relaxed)
         std.rt.atomic_store_at<u64>(diag_cell + LIBLLVM_DIAG_HIT_OFF, LIBLLVM_DIAG_HIT_NONE, .Relaxed)
         std.rt.atomic_store_at<u64>(diag_cell + LIBLLVM_DIAG_MSG_OFF, 0, .Relaxed)
+        std.rt.atomic_store_at<u64>(diag_cell + LIBLLVM_DIAG_FRAMES_ON_OFF, if o.frames { 1u64 } else { 0u64 }, .Relaxed)
+        std.rt.atomic_store_at<u64>(diag_cell + LIBLLVM_DIAG_FRAMES_PTR_OFF, 0u64, .Relaxed)
+        std.rt.atomic_store_at<u64>(diag_cell + LIBLLVM_DIAG_FRAMES_LEN_OFF, 0u64, .Relaxed)
+        std.rt.atomic_store_at<u64>(diag_cell + LIBLLVM_DIAG_FRAMES_CAP_OFF, 0u64, .Relaxed)
         LlvmC.v3(l.ctx_set_diag, ctx, LlvmC.diag_handler_addr().raw(), diag_cell)
         let m: u64 = 0u64
         let outcome: LlvmEmitResult = try {
             let t0: u64 = if trace { std.rt.monotonic_ns() } else { 0u64 }
-            m = if libllvm_level_is_size(o.level) {
+            m = if o.frames {
+                let reported = libllvm_ir_report_frames(ir)
+                if libllvm_level_is_size(o.level) { l.parse_ir(ctx, emit_ir_with_size_attr(reported, o.level), name)? } else { l.parse_ir(ctx, reported, name)? }
+            } else if libllvm_level_is_size(o.level) {
                 let patched = emit_ir_with_size_attr(ir, o.level)
                 l.parse_ir(ctx, patched, name)?
             } else {
@@ -954,11 +1043,12 @@ priv fn Llvm.compile_bytes_with(l: Llvm, ir: str, name: str, o: ObjOptions, tm: 
             let t2: u64 = if trace { std.rt.monotonic_ns() } else { 0u64 }
             let bytes = l.emit_buffer(m, o, tm)?
             if trace { ns = LibllvmPhaseNs { parse: t1 - t0, passes: t2 - t1, codegen: std.rt.monotonic_ns() - t2 } }
-            LlvmEmitResult.Ok { bytes }
+            LlvmEmitResult.Ok { bytes, frames: [] }
         } catch {
             LlvmFault { msg } => LlvmEmitResult.Err { msg }
         }
         LlvmC.v3(l.ctx_set_diag, ctx, 0, 0)
+        frames = libllvm_frames_take(diag_cell)
         let diag_hit = std.rt.atomic_load_at<u64>(diag_cell + LIBLLVM_DIAG_HIT_OFF, .Relaxed)
         let diag_raw = std.rt.atomic_load_at<u64>(diag_cell + LIBLLVM_DIAG_MSG_OFF, .Relaxed)
         let diag_msg = if diag_raw == 0 {
@@ -972,20 +1062,20 @@ priv fn Llvm.compile_bytes_with(l: Llvm, ir: str, name: str, o: ObjOptions, tm: 
         if m != 0u64 { LlvmC.v1(l.mod_free, m) }
         LlvmC.v1(l.ctx_free, ctx)
         match outcome {
-            .Ok(bytes) => if diag_hit == LIBLLVM_DIAG_HIT_FRAME {
+            .Ok { bytes, .. } => if diag_hit == LIBLLVM_DIAG_HIT_FRAME {
                 fail LlvmFault { msg: "stack frame size exceeds limit: $diag_msg" }
             } else if diag_hit != LIBLLVM_DIAG_HIT_NONE {
                 fail LlvmFault { msg: "LLVM error: $diag_msg" }
             } else { bytes }
-            .Err(msg) => fail LlvmFault { msg }
+            .Err { msg } => fail LlvmFault { msg }
         }
     }
 }
 
 /// One `EmittedUnit` in-memory with the caller's machine: `compile_bytes_with` under the unit's
 /// own `.ll` name, so a worker's loop never copies a symbol string.
-priv fn Llvm.compile_unit(l: Llvm, u: EmittedUnit, o: ObjOptions, tm: u64, trace: bool, mut ns: LibllvmPhaseNs) -> std.bytes.Bytes fails { LlvmFault } {
-    l.compile_bytes_with(u.ir, "${u.bytes_hex}.ll", o, tm, trace, mut ns)?
+priv fn Llvm.compile_unit(l: Llvm, u: EmittedUnit, o: ObjOptions, tm: u64, trace: bool, mut ns: LibllvmPhaseNs, mut frames: Vec<u64>) -> std.bytes.Bytes fails { LlvmFault } {
+    l.compile_bytes_with(u.ir, "${u.bytes_hex}.ll", o, tm, trace, mut ns, mut frames)?
 }
 
 /// A fresh `LLVMTargetMachineRef` for `o` (its triple, CPU, features, codegen level, PIC and code
@@ -1056,13 +1146,13 @@ priv fn Llvm.emit_buffer(l: Llvm, m: u64, o: ObjOptions, tm: u64) -> std.bytes.B
     let src = LlvmC.h1(l.buf_start, mem_buf)
     let len = LlvmC.h1(l.buf_size, mem_buf)
     let copied: LlvmEmitResult = try {
-        LlvmEmitResult.Ok { bytes: libllvm_copy_raw_bytes(src, len)? }
+        LlvmEmitResult.Ok { bytes: libllvm_copy_raw_bytes(src, len)?, frames: [] }
     } catch {
         LlvmFault { msg } => LlvmEmitResult.Err { msg }
     }
     LlvmC.v1(l.membuf_free, mem_buf)
     match copied {
-        LlvmEmitResult.Ok { bytes } => bytes
+        LlvmEmitResult.Ok { bytes, .. } => bytes
         LlvmEmitResult.Err { msg } => fail LlvmFault { msg }
     }
 }

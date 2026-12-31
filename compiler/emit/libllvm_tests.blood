@@ -42,7 +42,7 @@ priv fn libllvm_compile_one(l: Llvm, ir: str, stem: str, o: ObjOptions) -> Vec<u
     let res = libllvm_compile_units_to_bytes(l, units.view_of(), [0u64], o)?
     let first = res.pop() ?? LlvmEmitResult.Err { msg: "libLLVM returned no result" }
     match first {
-        LlvmEmitResult.Ok { bytes } => std.slice.to_vec(bytes.view_of())
+        LlvmEmitResult.Ok { bytes, .. } => std.slice.to_vec(bytes.view_of())
         LlvmEmitResult.Err { msg } => fail LlvmFault { msg }
     }
 }
@@ -319,7 +319,7 @@ test "libllvm_compile_units_to_bytes compiles cleanly, keeps COFF clean, and com
             let idx = order[k]
             let serial_vec = libllvm_compile_one(l, units[idx].ir, "par_$idx", host)?
             let mem_vec: Vec<u8> = match par_bytes[k] {
-                LlvmEmitResult.Ok { bytes } => std.slice.to_vec(bytes.view_of())
+                LlvmEmitResult.Ok { bytes, .. } => std.slice.to_vec(bytes.view_of())
                 LlvmEmitResult.Err { .. } => []
             }
             assert mem_vec.len() > 32u64 && mem_vec == serial_vec && libllvm_has(mem_vec, "par_fn_$idx")
@@ -870,7 +870,7 @@ test "a mixed-level batch steals every unit once across workers and matches fres
         assert batch.len() == units.len()
         for k in 0u64..batch.len() {
             let reused: Vec<u8> = match batch[k] {
-                LlvmEmitResult.Ok { bytes } => std.slice.to_vec(bytes.view_of())
+                LlvmEmitResult.Ok { bytes, .. } => std.slice.to_vec(bytes.view_of())
                 LlvmEmitResult.Err { .. } => []
             }
             assert libllvm_tier_matches(l, units[k], levels[k], host, reused)?
@@ -921,7 +921,7 @@ test "a tiered libLLVM batch answers out-of-order units in order and matches fre
         for k in 0u64..order.len() {
             let idx = order[k]
             let reused: Vec<u8> = match batch[k] {
-                LlvmEmitResult.Ok { bytes } => std.slice.to_vec(bytes.view_of())
+                LlvmEmitResult.Ok { bytes, .. } => std.slice.to_vec(bytes.view_of())
                 LlvmEmitResult.Err { .. } => []
             }
             assert libllvm_tier_matches(l, units[idx], levels[idx], host, reused)?
@@ -2182,4 +2182,36 @@ test "libllvm places DSO-local offset-only ELF constants in .rodata and keeps .d
             }
         }
     }
+}
+
+test "with frames on, libLLVM reports each Blood function's frame and leaves the object unchanged" {
+    let .Some(l) = libllvm_loaded() else { return }
+    if !std.os.linux() { return }
+    let big = "blood$$t.big$$0123456789abcdef0123456789abcdef"
+    let leaf = "blood$$t.leaf$$fedcba9876543210fedcba9876543210"
+    let ir = "target triple = \"x86_64-unknown-linux-gnu\"\ndeclare void @use(ptr)\ndefine void @\"$big\"() #0 {\n  %a = alloca [100 x i64]\n  call void @use(ptr %a)\n  ret void\n}\ndefine void @\"$leaf\"() #0 {\n  ret void\n}\nattributes #0 = { noinline \"frame-pointer\"=\"all\" \"warn-stack-size\"=\"${compiler.MAX_STACK_FRAME_BYTES}\" }\n"
+    let o = libllvm_host()
+    let plain = libllvm_compile_one(l, ir, "frames_off", o)?
+    o.frames = true
+    let units: Vec<EmittedUnit> = [EmittedUnit { name: "frames_off", ir: ir.clone(), key: compiler.DefHash { a: 0, b: 0, c: 0, d: 0 }, bytes_hex: "frames_off", shared: [] }]
+    let res = libllvm_compile_units_to_bytes(l, units.view_of(), [0u64], o)?
+    let LlvmEmitResult.Ok { bytes, frames } = res[0u64] else { assert false; return }
+    assert std.slice.to_vec(bytes.view_of()) == plain
+    let got = Map.new<u64, u64>()
+    let k: u64 = 0u64
+    while k + 1u64 < frames.len() { got.insert(frames[k], frames[k + 1u64]); k += 2u64 }
+    let big_word = compiler.fn_symbol_hash_word(big) ?? 0u64
+    let leaf_word = compiler.fn_symbol_hash_word(leaf) ?? 0u64
+    assert big_word != 0u64 && leaf_word != 0u64
+    assert (got.get_cloned(big_word) ?? 0u64) >= 800u64
+    assert (got.get_cloned(leaf_word) ?? 0u64) == 8u64
+}
+
+test "libllvm_frame_report reads the function and size of LLVM's frame diagnostic" {
+    let r = libllvm_frame_report("stack frame size (824) exceeds limit (0) in function 'blood$$t.f$$0123456789abcdef0123456789abcdef'")
+    let .Some((word, size)) = r else { assert false; return }
+    assert size == 824u64 && word == (compiler.fn_symbol_hash_word("blood$$t.f$$0123456789abcdef0123456789abcdef") ?? 1u64)
+    let .Some((cw, cs)) = libllvm_frame_report("stack frame size (16) exceeds limit (0) in function 'memcpy_helper'") else { assert false; return }
+    assert cw == 0u64 && cs == 16u64
+    assert libllvm_frame_report("unrelated warning") is .None
 }

@@ -735,26 +735,54 @@ priv fn cancel_hub_unlock_ancestors(start_hub_a: u64, tid: u64) {
 }
 
 /// Ensures `hub_a` and every ancestor hub are linked onto their parent's `children` list so parent
-/// cancellation wakes any waiter or child task attached below `hub_a`. Recurses before locking
-/// `parent_hub` to keep the strict top-down lock order (`parent -> child`), publishes
+/// cancellation wakes any waiter or child task attached below `hub_a`. Readies the chain bottom-up
+/// ([[cancel_hub_link_prepare]], up to the first hub that needs no link), then links it top-down
+/// ([[cancel_hub_link_one]]) to keep the strict lock order (`parent -> child`), without recursion so
+/// its stack use does not grow with the scope depth: each level walks up from `hub_a` again, which
+/// costs loads quadratic in the depth and no storage. Each link publishes
 /// `pa.children = hub_a` before `first.sibling_prev = hub_a`, and transitions `ha.linked`
 /// `1 -> 2` via CAS last (serialized with non-root [[cancel_hub_unlink_parent_with]] under
 /// `parent_hub.lock`, rolling back if the CAS fails) so a trap mid-insert is cleanly detected and
 /// rolled back by [[cancel_hub_rollback_half_link]].
 priv fn cancel_hub_ensure_linked(hub_a: u64) {
-    if hub_a == 0u64 { return }
+    let n: u64 = 0u64
+    let at: u64 = hub_a
+    while cancel_hub_link_prepare(at) {
+        n += 1u64
+        at = cancel_hub_addrs(at).parent_hub_addr
+    }
+    while n > 0u64 {
+        n -= 1u64
+        let x: u64 = hub_a
+        for _ in 0u64..n { x = cancel_hub_addrs(x).parent_hub_addr }
+        cancel_hub_link_one(x)
+    }
+}
+
+/// [[cancel_hub_ensure_linked]]'s bottom-up step on `hub_a`: readies a deferred hub, links a root
+/// hub on the spot, and returns whether `hub_a` still needs [[cancel_hub_link_one]] under its parent
+/// (its parent then readied next).
+priv fn cancel_hub_link_prepare(hub_a: u64) -> bool {
+    if hub_a == 0u64 { return false }
     let ha = cancel_hub_addrs(hub_a)
     let st0 = std.rt.atomic_load_at<u32>(ha.linked_a, std.sync.Ordering.Acquire)
-    if st0 == HUB_LINKED || st0 == HUB_UNINIT { return }
+    if st0 == HUB_LINKED || st0 == HUB_UNINIT { return false }
     if st0 == HUB_DEFERRED {
         let (prev, won) = std.rt.atomic_cas_at<u32>(ha.linked_a, HUB_DEFERRED, HUB_PREPARED, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
-        if !won && prev != HUB_PREPARED { return }
+        if !won && prev != HUB_PREPARED { return false }
     }
     if ha.parent_hub_addr == 0u64 {
         let _ = std.rt.atomic_cas_at<u32>(ha.linked_a, 1u32, 2u32, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
-        return
+        return false
     }
-    cancel_hub_ensure_linked(ha.parent_hub_addr)
+    true
+}
+
+/// [[cancel_hub_ensure_linked]]'s top-down step: links a readied non-root `hub_a` onto its parent's
+/// `children` under `parent_hub.lock` (its parent already linked), then fires it if the parent has
+/// already been cancelled.
+priv fn cancel_hub_link_one(hub_a: u64) {
+    let ha = cancel_hub_addrs(hub_a)
     let pa = cancel_hub_addrs(ha.parent_hub_addr)
     std.rt.mutex_lock_at(pa.lock_a, pa.owner_a)
     let (linked_ok, parent_fired) = if std.rt.atomic_load_at<u32>(ha.linked_a, std.sync.Ordering.Acquire) == 1u32 {
@@ -835,15 +863,46 @@ priv fn pool_task_cancel_key(f: ScopeFrame) -> u64 {
 /// inherits a hub lock a trap left held by this thread ([[std.rt.recover_hub_slot]]); every lock is
 /// released on the way out. Every hub lock here is taken with the non-allocating, non-spawning
 /// `mutex_lock_no_hint_at`.
+/// The walk is a loop over the tree's parent links, not a recursion, so its stack use does not grow
+/// with the scope depth: a hub's lock is released once its last child is done, after its next
+/// sibling is read under the parent's lock.
 priv fn cancel_hub_detach_tree(hub_a: u64, recovering_tid: u64, acc: u64, keep_poll: bool) -> u64 {
     if hub_a == 0u64 { return acc }
+    let first = cancel_hub_detach_one(hub_a, recovering_tid, acc, keep_poll)
+    loop (at: u64 = hub_a, child: u64 = cancel_hub_first_child(hub_a), out: u64 = first) {
+        if child != 0u64 {
+            let got = cancel_hub_detach_one(child, recovering_tid, out, keep_poll)
+            continue(child, cancel_hub_first_child(child), got)
+        }
+        let aa = cancel_hub_addrs(at)
+        if at == hub_a {
+            std.rt.mutex_unlock_at(aa.lock_a, aa.owner_a)
+            break out
+        }
+        let sibling = std.rt.atomic_load_at<u64>(aa.sibling_next_a, std.sync.Ordering.Acquire)
+        std.rt.mutex_unlock_at(aa.lock_a, aa.owner_a)
+        if sibling != 0u64 {
+            let got = cancel_hub_detach_one(sibling, recovering_tid, out, keep_poll)
+            continue(sibling, cancel_hub_first_child(sibling), got)
+        }
+        continue(aa.parent_hub_addr, 0u64, out)
+    }
+}
+
+/// The first hub on `hub_a`'s `children` list, read under `hub_a`'s lock.
+priv fn cancel_hub_first_child(hub_a: u64) -> u64 {
+    std.rt.atomic_load_at<u64>(cancel_hub_addrs(hub_a).children_a, std.sync.Ordering.Acquire)
+}
+
+/// [[cancel_hub_detach_tree]]'s step on one hub: takes `hub_a`'s lock (or inherits it), marks it
+/// fired, detaches its waiters onto `acc` and answers the chain's new head, leaving the lock held.
+priv fn cancel_hub_detach_one(hub_a: u64, recovering_tid: u64, acc: u64, keep_poll: bool) -> u64 {
     let ha = cancel_hub_addrs(hub_a)
     let inherited = cancel_hub_held_by(ha, recovering_tid)
     // Always the no-hint runtime lock: a contended `mutex_lock_at` enters the scheduler (it may
     // wake or spawn a carrier, which can trap) while this walk's detached nodes live only in `acc`,
     // unreachable from any hub, so a trap there would strand their waiters forever.
     if !inherited { std.rt.mutex_lock_no_hint_at(ha.lock_a, ha.owner_a) }
-    defer std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
     if inherited { cancel_hub_rollback_half_link(ha) }
     std.rt.atomic_store_at<u32>(ha.fired_a, 1u32, std.sync.Ordering.Release)
     let head = std.rt.atomic_load_at<u64>(ha.waiters_a, std.sync.Ordering.Relaxed)
@@ -854,7 +913,7 @@ priv fn cancel_hub_detach_tree(hub_a: u64, recovering_tid: u64, acc: u64, keep_p
     if std.rt.atomic_load_at<u64>(ha.coop_waiters_a, std.sync.Ordering.Relaxed) != 0u64 {
         std.rt.wait_line_drain_and_fire_uc(ha.coop_waiters_a, true)
     }
-    let chain = loop (cur: u64 = head, kept: u64 = 0u64, out: u64 = acc) {
+    loop (cur: u64 = head, kept: u64 = 0u64, out: u64 = acc) {
         if cur == 0u64 { break out }
         let wn = cancel_wait_node_addrs(cur)
         let next = std.rt.atomic_load_at<u64>(wn.next_a, std.sync.Ordering.Relaxed)
@@ -873,11 +932,6 @@ priv fn cancel_hub_detach_tree(hub_a: u64, recovering_tid: u64, acc: u64, keep_p
         std.rt.atomic_store_at<u64>(wn.next_a, out, std.sync.Ordering.Relaxed)
         std.rt.atomic_store_at<u64>(wn.linked_hub_a, hub_a | CANCEL_WAIT_DETACHED_BIT, std.sync.Ordering.Release)
         continue(next, kept, cur)
-    }
-    loop (cur_c: u64 = std.rt.atomic_load_at<u64>(ha.children_a, std.sync.Ordering.Acquire), out: u64 = chain) {
-        if cur_c == 0u64 { break out }
-        let next_c = std.rt.atomic_load_at<u64>(cancel_hub_addrs(cur_c).sibling_next_a, std.sync.Ordering.Acquire)
-        continue(next_c, cancel_hub_detach_tree(cur_c, recovering_tid, out, keep_poll))
     }
 }
 

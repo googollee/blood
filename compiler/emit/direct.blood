@@ -674,10 +674,11 @@ priv fn emit_receipt_specs_in_place(
 }
 
 /// Whether this K2 emit is the cold oracle for receipt reuse (`cold_oracle`, `BLOOD_QUERY_V2_COLD=1`,
-/// `BLOOD_VERIFY=1|full`): it must answer as a first build, so it neither reads nor writes any
-/// evidence, its receipts and its scan table alike.
+/// `BLOOD_VERIFY=1|full`, or stack bounds, which need every object compiled): it must answer
+/// as a first build, so it neither reads nor writes any evidence, its receipts and its scan table
+/// alike.
 pub fn emit_receipt_oracle(cold_oracle: bool) -> bool needs { std.os.Libc } {
-    if cold_oracle { return true }
+    if cold_oracle || emit_stack_frames_on() { return true }
     let verify_raw: str = provide { std.sys.SystemEnv } { std.sys.env_knob("VERIFY") } ?? ""
     verify_raw == "1" || verify_raw == "full" || blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") == "1"
 }

@@ -1,0 +1,208 @@
+/// Worst-case stack depth over a call graph: what sizes a `StackTasks` task stack.
+///
+/// A node's bound is its own frame, plus the return address the call into it pushes, plus the
+/// largest bound among its callees. A node has none when it reaches a call-graph cycle, a call
+/// the graph could not resolve, or foreign code with no stated bound. Each node keeps the callee
+/// its bound came through, so the worst chain (or the chain to the reason) can be walked back.
+namespace blood.link;
+
+/// What a native `blood build` does with stack bounds ([[StackBoundsMode]]): unset or `0` nothing,
+/// `1` sizes each `StackTasks` fork job's stack by its bound, and `report` also prints every
+/// job's bound to stderr. Either keeps each function's frame size beside its object, so the build
+/// compiles every object.
+pub const STACK_BOUNDS_ENV: str = "BLOOD_STACK_BOUNDS"
+
+/// The modes [[STACK_BOUNDS_ENV]] names.
+@derive(Copy, Eq)
+pub enum StackBoundsMode { Off, Size, Report }
+
+/// The mode [[STACK_BOUNDS_ENV]]'s text `v` names, or `None` for text naming none.
+pub fn stack_bounds_mode_of(v: str) -> Option<StackBoundsMode> {
+    if v == "" || v == "0" { return .Some(.Off) }
+    if v == "1" { return .Some(.Size) }
+    if v == "report" { return .Some(.Report) }
+    .None
+}
+
+/// Bytes the `call` into a function pushes: its return address.
+pub const STACK_RETURN_BYTES: u64 = 8u64
+
+/// No next node on a chain.
+pub const STACK_NO_NEXT: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// One call out of a function.
+pub enum StackEdge {
+    /// A direct call to node `to`.
+    Call { to: u64 }
+    /// A call through a closure or function pointer whose target the graph does not know.
+    Indirect
+    /// A call into code outside the graph with no stated bound; `what` names it.
+    Foreign { what: str }
+}
+
+/// One function: its name, the frame its code reserves (`.None` when no size was reported),
+/// and every call it makes.
+pub struct StackNode {
+    pub name: str
+    pub frame: Option<u64> = .None
+    pub edges: Vec<StackEdge> = []
+}
+
+/// Why a node has no bound, or `Bounded`.
+pub enum StackWhy {
+    Bounded
+    /// The node reaches a cycle of calls.
+    Cycle
+    /// The node reaches an unresolved indirect call.
+    Indirect
+    /// The node reaches foreign code with no bound; `what` names it.
+    Foreign { what: str }
+}
+
+/// The bound of every node of a graph, by node index.
+pub struct StackBounds {
+    /// Worst-case bytes from entry to the deepest return; meaningful only when bounded.
+    pub bytes: Vec<u64>
+    /// The callee the worst chain (or the chain to the reason) goes through, or [[STACK_NO_NEXT]].
+    pub next: Vec<u64>
+    pub why: Vec<StackWhy>
+    /// How many nodes on each node's worst chain had no frame size (counted as empty).
+    pub unsized: Vec<u64>
+    /// Whether each node is in a cycle of calls (a component of two or more, or calling itself).
+    pub cyclic: Vec<bool>
+    /// The bytes of the worst chain leaving out what has no bound: a foreign or indirect call counts
+    /// as empty and a cycle is run once, through its deepest member. Equal to `bytes` when bounded,
+    /// and a floor otherwise.
+    pub partial: Vec<u64>
+    /// Each node's strongly connected component, so a report can group the members of one cycle.
+    pub comp: Vec<u64>
+}
+
+/// Whether node `i` of `b` has a bound.
+priv fn stack_bounded(b: StackBounds, i: u64) -> bool { b.why[i] is StackWhy.Bounded }
+
+/// The chain from `from` along [[StackBounds.next]], ending at the last node or, for a cycle,
+/// just before a node repeats.
+pub fn stack_bound_path(b: StackBounds, from: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let at = from
+    loop {
+        if at == STACK_NO_NEXT || !seen.insert(at) { break }
+        out.push(at)
+        at = b.next[at]
+    }
+    out
+}
+
+/// Bounds every node of `nodes`. A `Call` to an index out of range counts as `Indirect`.
+pub fn stack_bounds(nodes: [StackNode]) -> StackBounds {
+    let n = nodes.len()
+    let edge_start: Vec<u64> = Vec.with_capacity(n + 1u64)
+    let targets: Vec<u64> = []
+    edge_start.push(0u64)
+    for i in 0..n {
+        for e in nodes[i].edges {
+            if e is StackEdge.Call { to } && to < n { targets.push(to) }
+        }
+        edge_start.push(targets.len())
+    }
+    let scc = compiler.csr_sccs(edge_start.view_of(), targets.view_of())
+    let bytes: Vec<u64> = Vec.filled(n, 0u64)
+    let next: Vec<u64> = Vec.filled(n, STACK_NO_NEXT)
+    let why: Vec<StackWhy> = Vec.with_capacity(n)
+    for _ in 0..n { why.push(StackWhy.Bounded) }
+    let unsized: Vec<u64> = Vec.filled(n, 0u64)
+    let cyclic_at: Vec<bool> = Vec.filled(n, false)
+    let partial: Vec<u64> = Vec.filled(n, 0u64)
+    // Components come sinks first, so every callee outside a node's own component is done.
+    for c in 0..(scc.at.len() - 1u64) {
+        let lo = scc.at[c]
+        let hi = scc.at[c + 1u64]
+        let cyclic = hi - lo > 1u64 || stack_calls_self(nodes[scc.members[lo]], scc.members[lo])
+        if cyclic {
+            let deepest: u64 = 0u64
+            for k in lo..hi {
+                let v = scc.members[k]
+                why[v] = StackWhy.Cycle
+                next[v] = stack_cycle_step(nodes, scc.comp.view_of(), v)
+                cyclic_at[v] = true
+                let own = stack_partial_own(nodes, scc.comp.view_of(), partial.view_of(), v)
+                if own > deepest { deepest = own }
+            }
+            for k in lo..hi { partial[scc.members[k]] = deepest }
+            continue
+        }
+        let v = scc.members[lo]
+        partial[v] = stack_partial_own(nodes, scc.comp.view_of(), partial.view_of(), v)
+        let worst: u64 = 0u64
+        let worst_next = STACK_NO_NEXT
+        let worst_unsized: u64 = 0u64
+        let found = StackWhy.Bounded
+        let found_next = STACK_NO_NEXT
+        for e in nodes[v].edges {
+            if !(found is StackWhy.Bounded) { break }
+            match e {
+                StackEdge.Call { to } => {
+                    if to >= n {
+                        found = StackWhy.Indirect
+                    } else if !(why[to] is StackWhy.Bounded) {
+                        found = stack_why_copy(why[to])
+                        found_next = to
+                    } else if worst_next == STACK_NO_NEXT || bytes[to] > worst {
+                        worst = bytes[to]
+                        worst_next = to
+                        worst_unsized = unsized[to]
+                    }
+                }
+                StackEdge.Indirect => { found = StackWhy.Indirect }
+                StackEdge.Foreign { what } => { found = StackWhy.Foreign { what: what.clone() } }
+            }
+        }
+        if !(found is StackWhy.Bounded) {
+            why[v] = found
+            next[v] = found_next
+            continue
+        }
+        let own: u64 = nodes[v].frame ?? 0u64
+        bytes[v] = own + STACK_RETURN_BYTES + worst
+        next[v] = worst_next
+        unsized[v] = worst_unsized + if nodes[v].frame is .None { 1u64 } else { 0u64 }
+    }
+    StackBounds { bytes, next, why, unsized, cyclic: cyclic_at, partial, comp: scc.comp.clone() }
+}
+
+/// Node `v`'s frame, its return address and the deepest [[StackBounds.partial]] among its callees
+/// outside its own component (done before it, as components come sinks first).
+priv fn stack_partial_own(nodes: [StackNode], comp: [u64], partial: [u64], v: u64) -> u64 {
+    let deepest: u64 = 0u64
+    for e in nodes[v].edges {
+        if e is StackEdge.Call { to } && to < comp.len() && comp[to] != comp[v] && partial[to] > deepest { deepest = partial[to] }
+    }
+    (nodes[v].frame ?? 0u64) + STACK_RETURN_BYTES + deepest
+}
+
+/// Whether `node` (index `self_at`) calls itself directly.
+priv fn stack_calls_self(node: StackNode, self_at: u64) -> bool {
+    for e in node.edges {
+        if e is StackEdge.Call { to } && to == self_at { return true }
+    }
+    false
+}
+
+/// The first callee of `v` inside `v`'s own component, so a walk stays on the cycle.
+priv fn stack_cycle_step(nodes: [StackNode], comp: [u64], v: u64) -> u64 {
+    for e in nodes[v].edges {
+        if e is StackEdge.Call { to } && to < comp.len() && comp[to] == comp[v] { return to }
+    }
+    STACK_NO_NEXT
+}
+
+priv fn stack_why_copy(w: StackWhy) -> StackWhy {
+    match w {
+        StackWhy.Bounded => StackWhy.Bounded
+        StackWhy.Cycle => StackWhy.Cycle
+        StackWhy.Indirect => StackWhy.Indirect
+        StackWhy.Foreign { what } => StackWhy.Foreign { what: what.clone() }
+    }
+}

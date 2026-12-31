@@ -78,7 +78,7 @@ pub struct ForeignCallback { params: Vec<ForeignParam>, ret: ForeignRet, ctx_par
 pub struct ForeignSig {
     symbol: str, kind: compiler.FfiKind, params: Vec<ForeignParam>, ret: ForeignRet,
     errno: bool, variadic_from: Option<u8>, callbacks: Vec<ForeignCallback> = [], ctx_param: Option<u8> = .None,
-    target_mask: u8 = 255,
+    target_mask: u8 = 255, stack_bound: Option<u64> = .None, sanitizer_hook: bool = false,
 }
 
 @derive(Eq, Copy)
@@ -210,7 +210,7 @@ pub fn foreign_signature(env: blood.Sigs, row: u32, op: blood.SigOp) -> ForeignS
         }
     }
     let bare: str = blood.ffi_csig_symbol(symbol)
-    ForeignSig { symbol: bare, kind, params, ret, errno, variadic_from: op.variadic_from, callbacks, ctx_param, target_mask: op.target_mask }
+    ForeignSig { symbol: bare, kind, params, ret, errno, variadic_from: op.variadic_from, callbacks, ctx_param, target_mask: op.target_mask, stack_bound: op.stack_bound, sanitizer_hook: op.sanitizer_hook }
 }
 
 /// `@c_symbol("name")` is C symbol `name`'s address, which only a typed C pointer holds: a

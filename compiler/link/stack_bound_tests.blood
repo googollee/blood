@@ -1,0 +1,132 @@
+/// Tests for `compiler/link/stack_bound.blood`.
+namespace blood.link;
+
+priv fn sb_node(name: str, frame: u64, move edges: Vec<StackEdge>) -> StackNode {
+    StackNode { name: name.clone(), frame: .Some(frame), edges: move edges }
+}
+
+/// A symbol hash whose `a` word is `a`.
+priv fn sb_sym(a: u64) -> compiler.SymbolHash { compiler.SymbolHash { a, b: 1u64, c: 2u64, d: 3u64 } }
+
+priv fn sb_call(to: u64) -> StackEdge { StackEdge.Call { to } }
+
+test "a chain's bound adds each frame and return address along the deepest callee" {
+    // 0 -> {1, 2}; 1 -> 3; 2 is a leaf larger than 1 alone but smaller than 1 -> 3.
+    let nodes: Vec<StackNode> = [
+        sb_node("root", 16u64, [sb_call(1u64), sb_call(2u64)]),
+        sb_node("mid", 32u64, [sb_call(3u64)]),
+        sb_node("wide", 100u64, []),
+        sb_node("deep", 200u64, []),
+    ]
+    let b = stack_bounds(nodes.view_of())
+    assert stack_bounded(b, 0u64) && stack_bounded(b, 2u64)
+    assert b.bytes[3u64] == 208u64
+    assert b.bytes[1u64] == 32u64 + 8u64 + 208u64
+    assert b.bytes[0u64] == 16u64 + 8u64 + 248u64
+    assert stack_bound_path(b, 0u64) == [0u64, 1u64, 3u64]
+    assert b.unsized[0u64] == 0u64
+}
+
+test "a node that reaches a cycle has no bound, and its chain walks into the cycle once" {
+    let nodes: Vec<StackNode> = [
+        sb_node("entry", 8u64, [sb_call(1u64)]),
+        sb_node("a", 8u64, [sb_call(2u64)]),
+        sb_node("b", 8u64, [sb_call(1u64)]),
+        sb_node("self", 8u64, [sb_call(3u64)]),
+    ]
+    let b = stack_bounds(nodes.view_of())
+    assert b.why[0u64] is StackWhy.Cycle && b.why[1u64] is StackWhy.Cycle && b.why[2u64] is StackWhy.Cycle
+    assert stack_bound_path(b, 0u64) == [0u64, 1u64, 2u64]
+    assert b.why[3u64] is StackWhy.Cycle
+    assert stack_bound_path(b, 3u64) == [3u64]
+}
+
+test "an indirect call or unbounded foreign code makes every caller unbounded, naming the cause" {
+    let nodes: Vec<StackNode> = [
+        sb_node("entry", 8u64, [sb_call(2u64), sb_call(1u64)]),
+        sb_node("calls_c", 8u64, [StackEdge.Foreign { what: "getaddrinfo" }]),
+        sb_node("calls_fn", 8u64, [StackEdge.Indirect]),
+        sb_node("bad_index", 8u64, [sb_call(99u64)]),
+    ]
+    let b = stack_bounds(nodes.view_of())
+    assert b.why[2u64] is StackWhy.Indirect
+    assert b.why[0u64] is StackWhy.Indirect
+    assert stack_bound_path(b, 0u64) == [0u64, 2u64]
+    let StackWhy.Foreign { what } = b.why[1u64] else { assert false; return }
+    assert what == "getaddrinfo"
+    assert b.why[3u64] is StackWhy.Indirect
+}
+
+test "a function with no reported frame counts as empty and is counted on the chain" {
+    let nodes: Vec<StackNode> = [
+        StackNode { name: "inlined_everywhere", edges: [sb_call(1u64)] },
+        sb_node("leaf", 24u64, []),
+    ]
+    let b = stack_bounds(nodes.view_of())
+    assert b.bytes[0u64] == 0u64 + 8u64 + 32u64
+    assert b.unsized[0u64] == 1u64 && b.unsized[1u64] == 0u64
+}
+
+test "stack_report fills frames by symbol word and prints each job's bound and chain" {
+    let g = StackGraph {
+        nodes: [
+            StackNode { name: "app.job#0123456789abcdef0123", edges: [StackEdge.Call { to: 1u64 }] },
+            StackNode { name: "app.leaf", edges: [] },
+            StackNode { name: "app.loop", edges: [StackEdge.Call { to: 2u64 }] },
+        ],
+        sym: [sb_sym(11u64), sb_sym(22u64), STACK_NO_SYM],
+        jobs: [0u64, 2u64],
+    }
+    let frames = Map.new<u64, u64>()
+    frames.insert(11u64, 32u64)
+    frames.insert(22u64, 16u64)
+    let text = stack_report(g, frames)
+    assert text.contains("2 fork jobs, 3 functions, 2 with a reported frame")
+    assert text.contains("  app.job#01234567: 64 B\n    app.job#01234567 [32] -> app.leaf [16]\n")
+    assert text.contains("  app.loop: no bound (at least 8 B leaving these out), it reaches a cycle\n")
+    assert text.contains("    a cycle of 1 function(s) entered at app.loop\n      via app.loop\n      members: app.loop\n")
+}
+
+test "stack_bounds marks cycle members and gives a floor that leaves unbounded calls out" {
+    // 0 -> 1 -> 2 -> 1 (a cycle), 0 -> 3 -> C code
+    let nodes: Vec<StackNode> = [
+        StackNode { name: "top", frame: .Some(16u64), edges: [StackEdge.Call { to: 1u64 }, StackEdge.Call { to: 3u64 }] },
+        StackNode { name: "a", frame: .Some(32u64), edges: [StackEdge.Call { to: 2u64 }] },
+        StackNode { name: "b", frame: .Some(48u64), edges: [StackEdge.Call { to: 1u64 }] },
+        StackNode { name: "c", frame: .Some(8u64), edges: [StackEdge.Foreign { what: "write" }] },
+    ]
+    let b = stack_bounds(nodes.view_of())
+    assert !b.cyclic[0] && b.cyclic[1] && b.cyclic[2] && !b.cyclic[3]
+    // The cycle runs once through its deepest member (48 + 8); `c` counts its C call as empty.
+    assert b.partial[1] == 56u64 && b.partial[2] == 56u64 && b.partial[3] == 16u64
+    assert b.partial[0] == 16u64 + 8u64 + 56u64
+    assert b.why[0] is StackWhy.Cycle || b.why[0] is StackWhy.Foreign { .. }
+}
+
+test "stack_job_bounds lists each bounded fork job by its whole symbol hash and leaves the rest out" {
+    let g = StackGraph {
+        nodes: [
+            StackNode { name: "app.job", edges: [StackEdge.Call { to: 1u64 }] },
+            StackNode { name: "app.leaf", edges: [] },
+            StackNode { name: "app.loop", edges: [StackEdge.Call { to: 2u64 }] },
+            StackNode { name: "app.c", edges: [StackEdge.Foreign { what: "puts" }] },
+        ],
+        sym: [sb_sym(11u64), sb_sym(22u64), sb_sym(33u64), sb_sym(44u64)],
+        jobs: [0u64, 2u64, 3u64],
+    }
+    let frames = Map.new<u64, u64>()
+    frames.insert(11u64, 32u64)
+    frames.insert(22u64, 16u64)
+    let rows = stack_job_bounds(g, frames)
+    assert rows.len() == 1u64
+    assert rows[0u64].0 == sb_sym(11u64)
+    assert rows[0u64].1 == 32u64 + 8u64 + 16u64 + 8u64
+}
+
+test "stack_bounds_mode_of names the three modes and nothing else" {
+    assert stack_bounds_mode_of("") == Option<StackBoundsMode>.Some(.Off)
+    assert stack_bounds_mode_of("0") == Option<StackBoundsMode>.Some(.Off)
+    assert stack_bounds_mode_of("1") == Option<StackBoundsMode>.Some(.Size)
+    assert stack_bounds_mode_of("report") == Option<StackBoundsMode>.Some(.Report)
+    assert stack_bounds_mode_of("yes") is .None
+}

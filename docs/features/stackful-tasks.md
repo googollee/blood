@@ -1,7 +1,8 @@
 # Stackful tasks
 
-Status: draft design for this experimental branch. Step 1 (the runtime) is built; steps 2 and 3
-(static stack bounds, `become`) are not. See "Status".
+Status: draft design for this experimental branch. Step 1 (the runtime) is built. Step 2 (stack
+bounds) is built as an opt-in: the report and stacks sized by their bound; the link rule is not.
+Step 3 (`become`) is not built. See "Status".
 
 `std.tasks.StackTasks` is a stackful provider of `std.tasks.Tasks`. A task that waits on a `Channel`,
 a `Mutex`, `sleep`, a join or a socket parks a small stack of its own instead of holding an OS thread.
@@ -32,12 +33,12 @@ is a task model that uses it without callbacks.
 | Per-task state | two compiler-emitted functions save and restore the task-owned thread-locals | yes |
 | Scheduler | one ready queue per carrier; a task stays on the carrier that started it | yes |
 | Waits | `Channel`, `Mutex`, `sleep`, joins and socket waits park the task | yes |
-| Blocking IO | files, DNS and ttys go to `std.rt.OffPoolTasks` | as today |
+| Blocking IO | files, DNS and ttys go to `std.rt.OffPoolTasks` | yes |
 | Fairness | cooperative: a task yields at a wait or `yield_now` | yes |
 | Targets | native Linux x86-64 and the VM; elsewhere forks run inline | yes |
-| Stack size | inferred static bound per `fork` site; an unbounded `fork` body is a `blood check` error | no: fixed 256 KiB |
-| `@bound` | asserts that the inferred bound exists; `@bound(N)` on an extern is an unsafe claim | no |
-| `on_carrier` | `std.tasks.on_carrier { ... }` runs unbounded, non-suspending code on the carrier stack | no |
+| Stack size | inferred static bound per fork job; an unbounded `fork` body fails the link | opt-in (`BLOOD_STACK_BOUNDS=1`): a bounded job's stack is sized by its bound; any other job, and every build without it, gets 256 KiB |
+| `@bound` | asserts that the inferred bound exists; `@bound(N)` on an extern is an unsafe claim | `@bound(N)` on externs; not on functions |
+| `on_carrier` | `std.tasks.on_carrier { ... }` runs unbounded, non-suspending code on the carrier stack | runtime only (`std.rt.stack_on_carrier`, used by the pool handoff) |
 | `become` | `become f(x)`: a guaranteed tail call with an identical signature | no |
 
 ## Status
@@ -58,13 +59,16 @@ Changes to `std/` take effect without a rebuild.
 | Resume plus suspend | 220 ns, of which 160 ns copies task state; the bare switch round trip is 14 ns |
 | Echo server, 1000 connections | one task per connection on each side, 204 ms in a dev build |
 | Overflow on a carrier | faults on the guard page; the report names a possible stack overflow |
+| Sieve stack size | each stage job bounded at 2904 B, run on a 16 KiB stack (`BLOOD_STACK_BOUNDS=1`) |
 | Sanitizers | the tests pass under `--asan`, `--tsan` and `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1` |
 
 Times are from a 2-vCPU KVM guest.
 
 ### Limits
 
-- Stacks are a fixed 256 KiB with a guard page. Nothing checks that a fork body fits.
+- Without `BLOOD_STACK_BOUNDS`, stacks are a fixed 256 KiB with a guard page, and nothing checks
+  that a fork body fits. With it, an unbounded job still gets 256 KiB and the link does not fail;
+  a bounded job's stack holds only what the bound counts (see "Stack bounds: limits").
 - Stacks switch only on native Linux x86-64. On every other target (wasm, Linux aarch64, macOS,
   Windows) a fork runs at once, inline on the forking stack, so a fork that waits for a later fork
   cannot finish. Nothing refuses `StackTasks` there, and no test builds it for those targets.
@@ -145,7 +149,8 @@ deferred-drop and clone queues, copied whole each way.
   `Tasks.Deterministic` does.
 - A thread deals its forks round-robin to itself and the carriers. A fork copies the closure packet
   (at most 4 KiB) to the top of a task stack and queues it, through the carrier's inbox when it is
-  another thread. Finished stacks go on the carrier's free list (up to 64). With no stack to be had
+  another thread. The stack is sized by the job's bound ("Stack sizes at run time"), and a finished
+  stack goes on the carrier's free list for its size class (up to 64 each). With no stack to be had
   (another target, a refused mapping), the job runs inline.
 - On each thread, the stack that is not a task stack is the root. A task that waits or yields
   switches to its root, which resumes the next ready task. A carrier's root does nothing else.
@@ -186,6 +191,23 @@ descriptor waits sleeps in `epoll_wait`, woken by its `eventfd`, and a busy root
 
 Regular files, DNS and stdin/stdout cannot be made non-blocking and stay on `std.rt.OffPoolTasks`.
 
+### Calls on the carrier stack
+
+- `std.rt.stack_on_carrier(work)` on a task runs `work` on the carrier thread's stack, below the
+  frames its root left in `task_stack_resume`, through `task_stack_call`: `__blood_stack_init` lays
+  a first frame there whose argument is a call block in the control block's free words, and
+  `blood_rt_stack_entry` tells the block apart by the mark one word above it, runs the call and
+  returns to the task. Anywhere else it runs `work` in place.
+- Only the stack changes: `work` sees the task's thread-locals. `SCHED_CURRENT` is `0` meanwhile, so
+  a wait inside `work` waits as the root does, and a nested call runs in place.
+- It runs in place under the VM and when a sanitizer's fibre hooks are in the image. A trap can
+  unwind out of `work` only inside an `@export` frame of the task's own (a task starts outside
+  any, where a trap ends the process); an unwind cleanup node then restores the task as current.
+- What goes through it: the pool's handoff (`pool_block_hint`, the `enter_blocking` and
+  `exit_blocking` hooks), the root's scheduler turn when a wait runs on the root, the native futex
+  wait and sleeps of a thread that runs no task (`park_u32_timeout_since`; a task parks through its
+  scheduler alone), lockdep's checks, and the `eventfd` write that wakes another carrier.
+
 ### Signals and sanitizers
 
 - Every carrier installs a `sigaltstack` (`__blood_rt_thread_init`), so a signal handler never runs
@@ -199,30 +221,45 @@ Regular files, DNS and stdin/stdout cannot be made non-blocking and stay on `std
 - The scheduler's tables are anonymous mappings. LeakSanitizer does not scan them, so they must not
   be the only reference to a heap block.
 
-## Step 2: static stack bounds (not built)
+## Step 2: static stack bounds
 
 Every function gets an inferred stack bound. A `fork` body under `StackTasks` must have one, so each
 task's stack is sized exactly.
 
+The check runs at link time, in `blood build` and `blood test`: only the link sees the whole program
+after each function is specialized on its provider, and only codegen knows frame sizes. `blood check`
+works unit by unit and does not report it. Whether a bound exists is the language rule; the bytes
+depend on the build (`--dev`, `--release`, sanitizers).
+
 ```
-blood check: decide whether a bound exists (structural)
-             -> error, for example: fork body reaches recursive cycle sieve -> sieve
-link:        compute the bound in bytes from LLVM's -stack-size-section, used only for sizing
+error: fork body has no stack bound
+  --> app.blood:12   fork { process(tree) }
+  path: process → count_nodes → count_nodes (recursive, not `become`)
 ```
 
-Only the bound's existence is a language rule; the bytes depend on the build. The analysis reuses the
-SCC machinery of `compiler/bir/suspends.blood`.
+### Computing the bound
+
+- **Call graph.** The link reads the BIR of every unit: direct calls, closure calls resolved by
+  following closure values, C calls. SCCs come from `csr_sccs` (`compiler/bir/scc.blood`).
+- **Frame sizes.** On the libLLVM path, every function carries `"warn-stack-size"="0"`, so LLVM reports
+  each nonzero frame through the diagnostic the 16 MiB frame ceiling already parses
+  (`stack frame size (N) exceeds limit (M)`); a function with no report has an empty frame. Sizes
+  are kept beside each object as `<obj>.frames`.
+- **The bound.** `B(f)` is `f`'s frame, plus 8 bytes for the return address, plus the largest `B` of
+  its callees. A cycle is bounded only when every edge in it is a `become`; it then costs its largest
+  member frame.
 
 ### `@bound`
 
-Boundedness is inferred for every function; `@bound` asserts it. A function is bounded when every
-direct callee is bounded, every call edge inside its SCC is a `become`, and every reachable extern and
-indirect call is bounded. Suspending does not affect boundedness.
+Boundedness is inferred for every function; `@bound` asserts it, and the link reports a function
+marked `@bound` that has none. A function is bounded when every direct callee is bounded, every call
+edge inside its SCC is a `become`, and every reachable extern and indirect call is bounded.
+Suspending does not affect boundedness.
 
 The rule applies only under `StackTasks`. Functions with evidence-bearing `needs` are specialized per
-provider (`compiler/own/sig/provider_cycle.blood`), so the check runs on the `StackTasks` instances and
-reports at the `provide { std.tasks.StackTasks }` site, with the path down to the `fork` and the
-cycle. Under `PoolTasks` existing code keeps compiling.
+provider (`compiler/own/sig/provider_cycle.blood`), so only the `StackTasks` instances are checked,
+and the report gives the path from the `provide { std.tasks.StackTasks }` site down to the `fork` and
+the cycle. Under `PoolTasks` existing code keeps building.
 
 ### Extern bounds
 
@@ -230,13 +267,19 @@ An extern's stack use comes from, in order of preference:
 
 1. **Inline `syscall`.** An extern bound to `= "syscall"` lowers to the instruction; it costs 0 bytes
    of user stack. A return in `-4095..=-1` maps to `fails { std.os.Errno }` without writing `errno`.
+   Today such an extern calls libc's `syscall()`.
 2. **`@bound(N)` on the extern declaration**, an unsafe claim that the call uses at most `N` bytes,
-   callees included. Only code that may declare and `provide` an extern service can write it.
-   Callers see an ordinary bounded function; `blood show` lists the claims a bound relies on.
-   Sanitizer builds run every `@bound(N)` extern on the carrier stack, because interceptors replace
-   the functions. Link with `-z now`, and pair each claim with a stack-painting test.
+   callees included. Only code that may declare and `provide` an extern service can write it. The
+   graph counts the call as a leaf of `N` bytes plus the return address (`extern <symbol>` in the
+   report). Callers see an ordinary bounded function; `blood show` lists the claims a bound relies
+   on. Sanitizer builds run every `@bound(N)` extern on the carrier stack, because interceptors
+   replace the functions. Link with `-z now`, and pair each claim with a stack-painting test.
 3. **The carrier stack.** An extern with no bound runs on the carrier stack; `Suspends` must infer
    false for it.
+
+`@sanitizer_hook` marks an extern op that only a sanitizer image calls (the ASan and TSan fibre
+entry points); the graph leaves its calls out. A call through a `@c_symbol` address is not an
+edge either.
 
 A wrong claim must crash: every task stack keeps its guard page, and LLVM stack probing
 (`"probe-stack"="inline-asm"`) stops a large frame from jumping over it.
@@ -246,28 +289,102 @@ A wrong claim must crash: every task stack keeps its guard page, and LLVM stack 
 | Case | Bound |
 | --- | --- |
 | `A -> B` closure parameter | a summary `max(C0, C1 + B(f1), ...)` over closure parameters; the literal is substituted at the call site |
+| closure captured by a closure | a term of the capturing closure's summary, as a parameter is; substituted where that closure is built |
 | `@inline` trailing closure | spliced: direct calls |
 | `fork` job | not counted in the caller; it sizes the new task's stack |
 | `fn(A) -> B` pointer | unbounded: must sit inside `on_carrier` |
 | generic `T.method` | a summary over trait methods; the impl is substituted at instantiation |
 | service op | a direct call after specialization |
 
-Closures cannot be stored, so each closure parameter traces to a literal along call arguments.
-Summaries are computed once per function and cached in `Stage<R>`. A cycle closed by substituting a
-literal (`walk → thunk → walk`) follows the same `become` rule.
+Closures cannot be stored, only passed down or captured, so each closure call traces to a literal.
+The fork job is the common case of a capture: it captures the fork body and calls it through
+`CallFn`. A cycle closed by substituting a literal (`walk → thunk → walk`) follows the same `become`
+rule.
 
-### Sizing the std runtime
+### A bounded runtime
 
-Measured on v0.0.22 (release, the sieve, 994 functions): 704 frames are empty, 246 are under 256 B, and
-9 are over 1 KB. Following direct calls, `Channel.recv` reaches about 13.5 KB and `Channel.send` about
-18 KB, mostly through cold paths (`uname`, `pool_help_on`, trap-chain publishing); the hot suspend
-path of `recv` is about 1 KB. To reach 1–2 KB per task (about 100–200 MB for 100k tasks):
+What a fork job reaches in `std` must be bounded. The runtime keeps its cold and unbounded paths off
+the task stack:
 
-1. Remove inline helping (`pool_wait` → `pool_help_on`) under `StackTasks`.
-2. Rewrite the runtime's recursion (`mutex_lock_slow_inner`, `pool_wait`, `pool_p_handoff`,
-   `pool_block_hint`, the cancel-hub walks) as loops.
-3. Move cold, heavy paths under `on_carrier`, or shrink them.
-4. Bound every extern.
+- The pool's handoff before a wait, the root's scheduler turn, a thread's native futex wait and
+  sleep, lockdep's checks and the cross-carrier `eventfd` write run through `std.rt.stack_on_carrier`
+  ("Calls on the carrier stack").
+- The cancel-hub walks and `Mutex`'s slow lock are loops; the stack switch, `clock_gettime` and the
+  sanitizer fibre hooks carry `@bound(N)` or `@sanitizer_hook`.
+
+The sieve's stage job (`Channel.recv`, `Channel.send`, joins) is bounded at 2904 B, with 6 of its
+functions counted as empty for want of a reported frame. Still unbounded on other paths: inline
+helping (`pool_wait` → `pool_help_on`) and the externs with no `@bound`.
+
+### Stack sizes at run time
+
+`std.tasks` wraps a fork body in a `|| -> ()` job, whose `code` is the closure adapter
+(`@qfnthunk_<hash>`) of the job's body. Under `BLOOD_STACK_BOUNDS` the link adds one object
+(`blood.emit.stack_bounds_object`) defining `@__blood_stack_bounds()`: the address of
+`{ count, [{ code, bytes }] }`, one row per bounded job, each `code` an `extern_weak` reference to
+the job's adapter. The runtime's own definition is a weak `0`, so a build without the table, or a
+job not in it, gets 256 KiB.
+
+The first fork copies the table once, sorted by code address (a heap sort, so the fork path keeps its
+bound); every fork then finds its job by binary search. [[std.rt.stack_job_bytes]] adds the closure
+packet, 1 KiB for the entry frames down to the job, and 8 KiB for a signal frame (only crash signals
+run on the alternate stack), then rounds up to a size class: 16, 32, 64, 128 or 256 KiB, each with
+its own free list per carrier. A stack past 256 KiB is mapped to its size and unmapped when its job
+ends.
+
+The table is linked only on Linux x86-64, without a sanitizer and without LTO, where the frames the
+objects report are the frames that run; otherwise the build says so and keeps 256 KiB.
+
+### Building with bounds
+
+```sh
+BLOOD_STACK_BOUNDS=1 blood build app.main -o /tmp/app       # size stacks by their bound
+BLOOD_STACK_BOUNDS=report blood build app.main -o /tmp/app  # and print every job's bound
+```
+
+Either mode builds like `BLOOD_QUERY_V2_COLD=1`: every object, std included, is compiled again and
+no receipt is read. A program that is already built and unchanged is not linked again, so it needs
+`BLOOD_QUERY_V2_COLD=1` as well. Any other value of `BLOOD_STACK_BOUNDS` fails the build.
+
+The report prints how many objects carry frame sizes and, for each fork job, its bound in bytes and
+the chain that sets it, or the reason it has none and the chain to the cause; each function on the
+chain shows its frame. Its last line says how many jobs the table sizes.
+
+- **The fork boundary** is [[std.rt.stack_sched_fork]]: the closure literals that reach its `job`
+  parameter are the fork jobs, and its inline fallback call of `job` is not an edge.
+- **The carrier boundary** is [[std.rt.stack_on_carrier]]: its call of `work` is not an edge.
+- **Closures** are followed context-insensitively: each closure parameter (and each captured
+  closure) stands for every literal that reaches it anywhere in the program, so a bound can be larger
+  than the summary in the table above would give. A closure call that no literal reaches is
+  indirect.
+- **No bound.** For a job with no bound the report gives a floor (C calls with no `@bound` and
+  indirect calls counted as empty, each cycle run once through its deepest member) and lists every
+  cause the job reaches: each C call with no `@bound`, with one caller and the shortest chain to it,
+  each unresolved indirect call, and each cycle with the chain that enters it and its members.
+
+The code is `blood.link.stack_graph` (`compiler/link/stack_graph.blood`), `blood.link.stack_bounds`
+(`compiler/link/stack_bound.blood`), `compiler.stack_bounds_table_ll`
+(`compiler/llvm/runtime/stack_switch.blood`) and the lookup in `std/rt/stack_sched.blood`.
+
+### Stack bounds: limits
+
+- A function with no reported frame (inlined, or built by the clang or direct x64 backend) counts as
+  empty; the report counts how many such functions a bound includes. Frames come from libLLVM only.
+- Calls that codegen adds below BIR (drop glue, runtime helpers) are not in the graph.
+- A sanitizer build's bound is not computed: its fibre hooks are left out and its frames differ.
+- An unbounded fork job gets 256 KiB and the build does not fail.
+
+### Progress
+
+| Part | State |
+| --- | --- |
+| Frame sizes, call graph, the report | built |
+| Stacks sized by their bound, size classes, the sorted table | built, opt-in (`BLOOD_STACK_BOUNDS`) |
+| Carrier boundary, runtime loops, `@bound(N)` and `@sanitizer_hook` on externs | built |
+| Frames always collected and cached, so a normal build sizes stacks | not built |
+| The rule: an unbounded fork body fails the link; `@bound` on functions | not built |
+| Inline `syscall`, the `blood show` claim listing, stack-painting tests, sanitizer bounds | not built |
+| Direct x64 backend frames | not built |
 
 ## Step 3: the recursion rule and `become` (not built)
 
@@ -326,8 +443,6 @@ frame, or a linear value is live.
 
 - How a trap caught by a recovering frame (an `@export` boundary in a library) unwinds on a task
   stack; no test covers it.
-- How each `fork` site's byte count reaches it at run time (a per-site size table before the final
-  link).
 - What `carrier_limit()` should return when a parked task holds no carrier.
 - Moving tasks between carriers, or placing a fork on its parent's carrier, to cut cross-thread hops.
 - A per-bucket kernel-waiter count.

@@ -384,6 +384,32 @@ pub fn item_target_mask(c: Ctx, attrs: Vec<blood.SurfaceAttr>) -> (u8, Vec<blood
     (mask, rest)
 }
 
+/// A foreign op's stack attributes: its `@bound(N)`, the stack bytes its call uses at most, callees
+/// included (an unsafe claim, `None` when `attrs` has none); whether it is `@sanitizer_hook`, an
+/// entry point only a sanitizer image calls; and the other attributes.
+priv fn item_stack_attrs(c: Ctx, attrs: Vec<blood.SurfaceAttr>) -> (Option<u64>, bool, Vec<blood.SurfaceAttr>) fails { blood.Rejected } {
+    let rest: Vec<blood.SurfaceAttr> = []
+    let bound: Option<u64> = .None
+    let span: Option<blood.TextSpan> = .None
+    let hook: Option<blood.TextSpan> = .None
+    for a in attrs {
+        if a.path == "sanitizer_hook" {
+            if hook is .Some(prev) { fail dup_reject_at(a.span, prev, "duplicate @sanitizer_hook attribute") }
+            if a.args.len() != 0u64 { fail word_reject(blood.Code.Syntax, a.span, "@sanitizer_hook takes no arguments") }
+            hook = .Some(a.span)
+            continue
+        }
+        if a.path != "bound" { rest.push(a.clone()); continue }
+        if span is .Some(prev) { fail dup_reject_at(a.span, prev, "duplicate @bound attribute; a foreign op states one stack bound") }
+        let bad_msg = "@bound requires one integer byte count, e.g. @bound(256)"
+        if a.args.len() != 1u64 || a.args[0u64].key != "" { fail word_reject(blood.Code.Syntax, a.span, bad_msg) }
+        bound = .Some(item_attr_u64_lit(c, a.args[0u64].value, a.span, bad_msg, "@bound value exceeds u64 range")?)
+        span = .Some(a.span)
+    }
+    if bound is .Some && hook is .Some(at) { fail word_reject(blood.Code.Syntax, at, "@sanitizer_hook and @bound(N) on one op: a sanitizer hook has no bound") }
+    (bound, hook is .Some, rest)
+}
+
 /// Service operations keep source order and carry the symbol, C variadic boundary and
 /// suspension into the wire row. A Blood op's written `from` rides its row (b4188): access
 /// judges the caller on the signature's own word (b3830) and the driver holds every layer to
@@ -457,7 +483,9 @@ pub fn item_more_service(mut c: Ctx, it: blood.SurfaceItem, members: Vec<blood.S
                 }
                 if m.contracts.len() != 0 { fail member_op_contract(c, m, .Service) }
                 if needs_row is .Some(written) { fail service_op_needs(mut c, it, m, written) }
-                let (op_mask, op_attrs) = item_target_mask(c, m.attrs)?
+                let (op_mask, masked_attrs) = item_target_mask(c, m.attrs)?
+                let (stack_bound, sanitizer_hook, op_attrs) = item_stack_attrs(c, masked_attrs)?
+                if (stack_bound is .Some || sanitizer_hook) && m.extern_binding is Option.None { fail word_reject(blood.Code.UnsupportedType, m.span, "@bound(N) and @sanitizer_hook mark a foreign op: an op of an `extern service` bound to a C symbol") }
                 let attrs = item_attrs(mut c, op_attrs)?
                 reject_service_self_attrs(c.d.refs, c.d.slots, own, op_attrs, attrs)?
                 let target_mask = service_mask & op_mask
@@ -478,7 +506,7 @@ pub fn item_more_service(mut c: Ctx, it: blood.SurfaceItem, members: Vec<blood.S
                     )?
                 }
                 item_param_marks(c, ps, params, "a service operation")?
-                ops.push(blood.DefOpSig { name: m.name.clone(), params: ps, ret: item_ret(mut c, ret)?, errors: item_fails_row(mut c, fails_row)?, private: m.private_item, symbol, variadic_from, ptr_params, target_mask, attrs, from_clause: item_from_clause(m, params)? })
+                ops.push(blood.DefOpSig { name: m.name.clone(), params: ps, ret: item_ret(mut c, ret)?, errors: item_fails_row(mut c, fails_row)?, private: m.private_item, symbol, variadic_from, ptr_params, target_mask, stack_bound, sanitizer_hook, attrs, from_clause: item_from_clause(m, params)? })
             }
             _ => fail gap(m.span, blood.Feature.Service)
         }

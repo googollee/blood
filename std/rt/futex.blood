@@ -425,11 +425,40 @@ priv fn native_wait_once(addr: u64, expected: u32, chunk_ns: u64) -> WaitOutcome
     }
 }
 
+/// A task parks through its scheduler alone ([[park_u32_timeout_task]]): [[stack_sched_park]] always
+/// takes a task's park. The native wait is for a thread running no task, and goes through
+/// [[stack_on_carrier]], where it runs in place, so no task stack reaches the kernel wait.
 @overflow(trap)
 priv fn park_u32_timeout_since(addr: u64, expected: u32, timeout_ns: u64, min_last_now: u64) {
     if timeout_ns == 0u64 { return }
     if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { return }
     if std.os.target_os() == 3u8 { return }
+    if std.perf.steps() == 0u64 && stack_sched_current() != 0u64 {
+        park_u32_timeout_task(addr, expected, timeout_ns, min_last_now)
+        return
+    }
+    stack_on_carrier({ => park_u32_timeout_thread(addr, expected, timeout_ns, min_last_now) })
+}
+
+/// [[park_u32_timeout_since]] on a task: parks it until a wake, a changed word or the deadline,
+/// charging the budget for the time like a native wait.
+@overflow(trap)
+priv fn park_u32_timeout_task(addr: u64, expected: u32, timeout_ns: u64, min_last_now: u64) {
+    let start: WaitBudget = wait_budget_start(timeout_ns, std.rt.monotonic_ns(), min_last_now);
+    loop (budget: WaitBudget = start) {
+        if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { break }
+        if budget.rem == 0u64 { break }
+        let before: u64 = std.rt.monotonic_ns();
+        let deadline: u64 = if budget.rem > std.u64.MAX - before { std.u64.MAX } else { before + budget.rem };
+        let _ = stack_sched_park(addr, expected, deadline);
+        continue(wait_budget_charge(budget, std.rt.monotonic_ns(), 1000u64))
+    }
+}
+
+/// [[park_u32_timeout_since]] on a thread running no task: the scheduler's turns while it has tasks,
+/// else the native wait, with the fallback sleeps.
+@overflow(trap)
+priv fn park_u32_timeout_thread(addr: u64, expected: u32, timeout_ns: u64, min_last_now: u64) {
     let start: WaitBudget = wait_budget_start(timeout_ns, std.rt.monotonic_ns(), min_last_now);
     loop (fallback: bool = false, backoff_ns: u64 = WAIT_FALLBACK_INIT_NS, budget: WaitBudget = start) {
         if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expected { break }

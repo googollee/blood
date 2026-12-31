@@ -109,6 +109,12 @@ pub struct DefOpSig {
     ptr_params: u64 = 0
     /// The OSes a foreign op exists on (`@target(os = ..)`), one bit per `TARGET_OS_WORDS` row; `255` is all.
     target_mask: u8 = 255
+    /// A foreign op's `@bound(N)`: an unsafe claim that the call uses at most `N` bytes of stack, callees
+    /// included. Stack bounds count it as a function whose frame is `N`.
+    stack_bound: Option<u64> = Option<u64>.None
+    /// A foreign op marked `@sanitizer_hook`: an entry point only a sanitizer image calls, which stack
+    /// bounds leave out (they do not bound sanitizer builds yet).
+    sanitizer_hook: bool = false
     private: bool
     /// The written `from` of a trait op (b1895): which parameters its result may borrow from.
     from_clause: std.meta.FromClause = std.meta.FromClause { rows: [] }

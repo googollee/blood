@@ -1945,7 +1945,7 @@ priv fn x64_compile_provider_libllvm(modules: Vec<str>, missing: Vec<u64>, o: Ob
     let k: u64 = 0u64
     for res in move results {
         match res {
-            LlvmEmitResult.Ok { bytes } => compiled.push(std.bytes.Bytes.into_vec(move bytes))
+            LlvmEmitResult.Ok { bytes, .. } => compiled.push(std.bytes.Bytes.into_vec(move bytes))
             LlvmEmitResult.Err { msg } => fail blood.dev.Fallback { reason: "provider module ${missing[k]}: $msg" }
         }
         k += 1u64

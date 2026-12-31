@@ -401,7 +401,9 @@ pub struct SigGeneric { bounds: Vec<SigBound>, linear: bool = false, default: Op
 @derive(bind.Pack)
 /// `target_mask`: a foreign op's `@target(os = ..)`, one bit per `std.os.Os` tag; `255` is every OS.
 /// `ptr_params`: the foreign op's `@ptr` parameters, bit `i` for parameter `i`, each one C pointer.
-pub struct SigOp { name: str, params: Vec<SigParam>, ret: TyId, fails: Vec<SlotPath>, symbol: Option<str>, private: bool = false, variadic_from: Option<u8> = Option<u8>.None , from: Vec<SigFromRow> = [], target_mask: u8 = 255, ptr_params: u64 = 0, defaults: Vec<Option<u32>> = [] }
+/// `stack_bound`: the foreign op's `@bound(N)`, the stack bytes its call uses at most.
+/// `sanitizer_hook`: the foreign op is `@sanitizer_hook`, called only in a sanitizer image.
+pub struct SigOp { name: str, params: Vec<SigParam>, ret: TyId, fails: Vec<SlotPath>, symbol: Option<str>, private: bool = false, variadic_from: Option<u8> = Option<u8>.None , from: Vec<SigFromRow> = [], target_mask: u8 = 255, ptr_params: u64 = 0, defaults: Vec<Option<u32>> = [], stack_bound: Option<u64> = Option<u64>.None, sanitizer_hook: bool = false }
 
 /// Ambient host capability vocabulary.
 /// `Cap.Poll`, `Cap.TlsRoots`, `Cap.Signals`, `Cap.Caps`, and `Cap.HostTelemetry` are internal

@@ -9572,7 +9572,8 @@ priv fn enter_blocking_into(kind: BlockKind, out_a: u64) -> BlockToken {
         .ContendedMutex => 1,
         .Syscall => 2,
     }
-    let _ = provide { PoolHookCall } { PoolHookCall.call(fp, POOL_HOOK_ENTER, page, kind_u, out_a, 0) }
+    // The hook runs the pool's handoff, so on a task stack it runs on the carrier's stack.
+    stack_on_carrier({ => let _ = provide { PoolHookCall } { PoolHookCall.call(fp, POOL_HOOK_ENTER, page, kind_u, out_a, 0) } })
     let page_id = rt_load_u64(out_a, 0)
     let slot = rt_load_u64(out_a, 8)
     let gen = rt_load_u64(out_a, 16)
@@ -9672,7 +9673,8 @@ pub fn exit_blocking(tok: BlockToken) {
     if page == 0u64 { return () }
     let fp: u64 = std.rt.atomic_load_at<u64>(page + POOL_HOOK_OFF, std.sync.Ordering.Acquire);
     if fp == 0u64 { return () }
-    let _ = provide { PoolHookCall } { PoolHookCall.call(fp, POOL_HOOK_EXIT, page, tok.page_id, tok.slot, tok.gen) };
+    // The hook retakes the pool's token, so on a task stack it runs on the carrier's stack.
+    stack_on_carrier({ => let _ = provide { PoolHookCall } { PoolHookCall.call(fp, POOL_HOOK_EXIT, page, tok.page_id, tok.slot, tok.gen) } })
 }
 
 /// [[exit_blocking]]'s in-pool body on `page`. Validates the slot, running pool state, full 64-bit
@@ -9850,8 +9852,12 @@ pub fn task_native_join(live_key: u64, cell: u64) {
 /// Outside a running pool with no pending request
 /// it only starts a due deferred `std.rt.OffPoolTasks` worker ([[pool_blocking_retry_from_waiter]]); it
 /// never maps the pool page, so WASM and the VM skip it.
+/// On a `std.tasks.StackTasks` task stack it runs on the carrier's stack ([[stack_on_carrier]]).
+pub fn pool_block_hint() { stack_on_carrier({ => pool_block_hint_here() }) }
+
+/// [[pool_block_hint]]'s body, on whichever stack it runs.
 @overflow(trap)
-pub fn pool_block_hint() {
+priv fn pool_block_hint_here() {
     let join_req: u64 = task_tls_read(TLS_NATIVE_JOIN_LIVE);
     if join_req != 0u64 {
         let join_cell: u64 = task_tls_read(TLS_NATIVE_JOIN_CELL);

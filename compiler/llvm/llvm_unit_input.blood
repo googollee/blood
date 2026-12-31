@@ -3,6 +3,9 @@
 /// The shared `UnitInput` schema and pure-BIR module builders live in `codegen/unit_input.blood`.
 namespace compiler;
 
+/// The adapter a closure value of the function `sym` calls through: `@qfnthunk_<32hex>`.
+pub fn closure_thunk_symbol(sym: SymbolHash) -> str { "@qfnthunk_${symbol_hex(sym, FN_HEX_DIGITS)}" }
+
 /// All emitted linker symbols for one function: readable `@blood$<label>$<32hex>` when labeled,
 /// keeping `unit_name` and helper symbols purely `SymbolHash`-derived so shard buckets stay fixed.
 pub fn symbol_fn_syms_labeled(sym: SymbolHash, fallibility: FnFallibility, label: Option<str>) -> UnitFnSyms fails { BodyGap } {
@@ -14,7 +17,7 @@ pub fn symbol_fn_syms_labeled(sym: SymbolHash, fallibility: FnFallibility, label
     }
     UnitFnSyms {
         fn_sym: unit_sym_owned(fn_symbol_labeled(sym, label))?, unit_name: "fn_$hex",
-        closure_thunk_sym: unit_sym_owned("@qfnthunk_$hex")?, closure_dispose_sym: unit_sym_owned("@__blood_fn_dispose_$hex")?,
+        closure_thunk_sym: unit_sym_owned(closure_thunk_symbol(sym))?, closure_dispose_sym: unit_sym_owned("@__blood_fn_dispose_$hex")?,
         cbenc_sym: unit_sym_owned("@__blood_cbenc_$hex")?, blame_sym: unit_sym_owned("@.fn_$blame_hex")?, fail_exit_sym: fe,
     }
 }
